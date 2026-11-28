@@ -9,10 +9,11 @@ import { apiFetch } from '@/lib/api';
 import { FEEDBACK_QUESTIONS } from '@/app/dashboard/feedbackQuestions';
 import {
     TrendingUp, Users, Award, AlertCircle,
-    Search, Download, Filter, RefreshCw, X, ChevronRight,
-    Star, MessageSquare, BookOpen, Clock, Target, FileDown, FileText, Check
+    Search, Download, Filter, RefreshCw, X, ChevronRight, ChevronDown,
+    Star, MessageSquare, BookOpen, Clock, Target, Activity, FileDown, FileText
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { getRatingPresentation } from '@/lib/rating';
 import { motion, AnimatePresence } from 'framer-motion';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -25,6 +26,10 @@ interface TeacherStat {
     response_count: number;
     category: string;
     std_deviation?: number;
+    rating_consistency?: string;
+    consistency_threshold?: number;
+    minimum_responses?: number;
+    category_explanation?: string;
     question_stats: {
         q1: number; q2: number; q3: number; q4: number; q5: number;
         q6: number; q7: number; q8: number; q9: number; q10: number;
@@ -266,12 +271,7 @@ export default function PerformanceReport() {
         doc.save(`Faculty_Performance_Report_${new Date().toISOString().split('T')[0]}.pdf`);
     };
 
-    const handleExportTeacherPDF = async (teacher: TeacherStat) => {
-        setLoading(true);
-        if (!TICK_IMG_B64) TICK_IMG_B64 = await loadBase64Image("https://ik.imagekit.io/nouse/New%20Folder/green%20tick");
-        if (!CROSS_IMG_B64) CROSS_IMG_B64 = await loadBase64Image("https://ik.imagekit.io/nouse/New%20Folder/cross");
-        setLoading(false);
-
+    const handleExportTeacherPDF = (teacher: TeacherStat) => {
         const doc = new jsPDF();
 
         // Header
@@ -309,27 +309,50 @@ export default function PerformanceReport() {
             styles: { fontSize: 12, cellPadding: 5 }
         });
 
+        const ratingDetailsY = (doc as any).lastAutoTable.finalY + 12;
+        doc.setFontSize(14);
+        doc.setTextColor(30, 41, 59);
+        doc.text("Why This Rating?", 14, ratingDetailsY);
+        autoTable(doc, {
+            startY: ratingDetailsY + 4,
+            body: [
+                ['Average Score', `${teacher.average_rating.toFixed(2)} / 5.0`],
+                ['Standard Deviation', teacher.std_deviation != null ? teacher.std_deviation.toFixed(2) : 'Unavailable'],
+                ['Rating Consistency', teacher.rating_consistency ?? 'Unavailable'],
+                ['Final Classification', teacher.category],
+            ],
+            theme: 'grid',
+            styles: { fontSize: 10, cellPadding: 3, textColor: [51, 65, 85] },
+            columnStyles: { 0: { cellWidth: 75, fontStyle: 'bold' }, 1: { cellWidth: 107 } },
+            alternateRowStyles: { fillColor: [248, 250, 252] },
+        });
+        const explanation = teacher.category_explanation || `The classification is ${teacher.category}. A detailed explanation is unavailable for this report.`;
+        autoTable(doc, {
+            startY: (doc as any).lastAutoTable.finalY + 5,
+            body: [[explanation]],
+            theme: 'plain',
+            styles: { fontSize: 9, cellPadding: 4, textColor: [71, 85, 105], fillColor: [238, 242, 255], overflow: 'linebreak' },
+            margin: { left: 14, right: 14 },
+        });
+
         // Detailed Parameters Table
         doc.setFontSize(14);
         doc.setTextColor(30, 41, 59);
         doc.text("Performance Breakdown", 14, (doc as any).lastAutoTable.finalY + 15);
 
         const parametersBody = Object.entries(teacher.question_stats).map(([key, value]) => {
-            const globalStat = summary?.global_question_stats?.[key];
-            const threshold = globalStat ? globalStat.threshold : 0;
-            const statusLabel = value < threshold ? 'CROSS' : 'TICK';
+            const rating = getRatingPresentation(value);
             return [
                 QUESTION_LABELS[key] || key,
                 value.toString(),
-                statusLabel
+                rating.category,
+                rating.color,
             ];
         });
 
-        const deferredImages = new Map();
-
         autoTable(doc, {
             startY: (doc as any).lastAutoTable.finalY + 20,
-            head: [['Evaluation Parameter', 'Score (Out of 5)', 'Verdict']],
+            head: [['Evaluation Parameter', 'Score (Out of 5)', 'Rating']],
             body: parametersBody,
             headStyles: { fillColor: [79, 70, 229] }, // indigo-600
             alternateRowStyles: { fillColor: [249, 250, 251] },
@@ -341,36 +364,13 @@ export default function PerformanceReport() {
             },
             didParseCell: (data) => {
                 if (data.section === 'body' && data.column.index === 2) {
-                    data.cell.text = [''];
-                }
-            },
-            didDrawCell: (data) => {
-                if (data.section === 'body' && data.column.index === 2) {
-                    const statusInfo = (data.row.raw as string[])[2];
-                    const imgB64 = statusInfo === 'TICK' ? TICK_IMG_B64 : CROSS_IMG_B64;
-                    if (imgB64) {
-                        const pageNum = data.pageNumber || (doc.internal as any).getCurrentPageInfo().pageNumber;
-                        deferredImages.set(data.row.index, {
-                            pageNumber: pageNum,
-                            x: data.cell.x,
-                            y: data.cell.y,
-                            width: data.cell.width,
-                            height: data.cell.height,
-                            imgB64
-                        });
-                    }
+                    const color = (data.row.raw as string[])[3];
+                    const [red, green, blue] = color.match(/[\da-f]{2}/gi)?.map((part) => parseInt(part, 16)) ?? [15, 23, 42];
+                    data.cell.styles.textColor = [red, green, blue];
+                    data.cell.styles.fontStyle = 'bold';
                 }
             }
         });
-
-        // Draw all captured images on their correct final layout coordinates
-        for (const imgData of Array.from(deferredImages.values())) {
-            doc.setPage(imgData.pageNumber);
-            const dim = 10;
-            const imgX = imgData.x + (imgData.width / 2) - (dim / 2);
-            const imgY = imgData.y + (imgData.height / 2) - (dim / 2);
-            doc.addImage(imgData.imgB64, 'PNG', imgX, imgY, dim, dim);
-        }
 
         doc.save(`Teacher_Report_${teacher.full_name.replace(/\s+/g, '_')}.pdf`);
     };
@@ -479,17 +479,13 @@ export default function PerformanceReport() {
         }
 
         const parametersRows = Object.entries(teacher.question_stats).map(([key, value]) => {
-            const globalStat = summary?.global_question_stats?.[key];
-            const threshold = globalStat ? globalStat.threshold : 0;
-            const isPass = value >= threshold;
-            const verdictText = isPass ? 'Satisfactory' : 'Needs Attention';
-            const verdictColor = isPass ? '#059669' : '#dc2626';
+            const rating = getRatingPresentation(value);
 
             return `
                 <tr>
                     <td style="padding: 10px 14px; border: 1px solid #e2e8f0; font-size: 13px; color: #1e293b;">${QUESTION_LABELS[key] || key}</td>
                     <td style="padding: 10px 14px; border: 1px solid #e2e8f0; text-align: center; font-weight: bold; font-size: 13px; color: #4338ca;">${value} / 5.0</td>
-                    <td style="padding: 10px 14px; border: 1px solid #e2e8f0; text-align: center; font-weight: bold; font-size: 12px; color: ${verdictColor};">${verdictText}</td>
+                    <td style="padding: 10px 14px; border: 1px solid #e2e8f0; text-align: center; font-weight: bold; font-size: 12px; color: ${rating.color};">${rating.category}</td>
                 </tr>
             `;
         }).join('');
@@ -546,6 +542,20 @@ export default function PerformanceReport() {
                         </tr>
                     </tbody>
                 </table>
+
+                <h2>Why This Rating?</h2>
+                <table class="grid-table">
+                    <tbody>
+                        <tr><td><strong>Average Score</strong></td><td>${teacher.average_rating.toFixed(2)} / 5.0</td></tr>
+                        <tr><td><strong>Standard Deviation</strong></td><td>${teacher.std_deviation != null ? teacher.std_deviation.toFixed(2) : 'Unavailable'}</td></tr>
+                        <tr><td><strong>Rating Consistency</strong></td><td>${teacher.rating_consistency ?? 'Unavailable'}${teacher.consistency_threshold != null && teacher.rating_consistency ? ` (std. dev. threshold: ${teacher.consistency_threshold.toFixed(2)})` : ''}</td></tr>
+                        <tr><td><strong>Final Classification</strong></td><td>${teacher.category}</td></tr>
+                    </tbody>
+                </table>
+                <p style="background-color: #eef2ff; border: 1px solid #c7d2fe; padding: 12px; color: #475569; line-height: 1.5;">
+                    <strong style="color: #6366f1;">Rating explanation</strong><br>
+                    ${teacher.category_explanation || `The classification is ${teacher.category}. A detailed explanation is unavailable for this report.`}
+                </p>
 
                 <h2>Performance Breakdown (10 Evaluation Parameters)</h2>
                 <table class="grid-table">
@@ -881,10 +891,10 @@ export default function PerformanceReport() {
                             initial={{ opacity: 0, scale: 0.95, y: 20 }}
                             animate={{ opacity: 1, scale: 1, y: 0 }}
                             exit={{ opacity: 0, scale: 0.95, y: 20 }}
-                            className="relative bg-white w-full max-w-4xl rounded-3xl shadow-2xl overflow-hidden flex flex-col md:flex-row max-h-[90vh] border-t-4 border-t-indigo-500"
+                            className="relative bg-white w-full max-w-4xl rounded-3xl shadow-2xl overflow-hidden flex min-h-0 flex-col md:flex-row max-h-[90vh] border-t-4 border-t-indigo-500"
                         >
                             {/* Left Sidebar: Profile Summary */}
-                            <div className="md:w-1/3 bg-gradient-to-b from-slate-50 to-white p-8 border-r border-slate-100">
+                            <div className="min-h-0 max-h-[42vh] overflow-y-auto overscroll-contain [scrollbar-width:thin] [scrollbar-color:#cbd5e1_transparent] md:max-h-none md:w-1/3 md:flex-shrink-0 bg-gradient-to-b from-slate-50 to-white p-5 md:p-6 border-r border-slate-100">
                                 <div className="flex flex-col items-center text-center">
                                     <div className={cn(
                                         "w-24 h-24 rounded-full flex items-center justify-center text-3xl font-black mb-4 border-4",
@@ -895,16 +905,63 @@ export default function PerformanceReport() {
                                     )}>
                                         {selectedTeacher.full_name.charAt(0)}
                                     </div>
-                                    <h2 className="text-2xl font-black text-slate-900 mb-1">{selectedTeacher.full_name}</h2>
-                                    <p className="text-sm font-mono text-slate-500 mb-6">{selectedTeacher.teacher_id}</p>
+                                    <h2 className="text-xl font-black text-slate-900 mb-1">{selectedTeacher.full_name}</h2>
+                                    <p className="text-sm font-mono text-slate-500 mb-4">{selectedTeacher.teacher_id}</p>
 
-                                    <div className="w-full space-y-4">
-                                        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+                                    <div className="w-full space-y-3">
+                                        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm">
                                             <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">Overall Rating</p>
                                             <div className="flex items-end gap-2">
-                                                <span className="text-4xl font-black text-slate-900">{selectedTeacher.average_rating}</span>
+                                                <span className="text-4xl font-black text-slate-900">{selectedTeacher.average_rating.toFixed(2)}</span>
                                                 <span className="text-slate-400 font-bold mb-1">/ 5.0</span>
                                             </div>
+                                            <details className="group mt-3 border-t border-slate-100 pt-2">
+                                                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 py-1 text-xs font-bold text-indigo-600 hover:text-indigo-800 [&::-webkit-details-marker]:hidden">
+                                                    <span>Why this rating?</span>
+                                                    <ChevronDown size={15} className="shrink-0 transition-transform group-open:rotate-180" />
+                                                </summary>
+                                                <div className="mt-2 space-y-2.5 text-left">
+                                                    <div className="divide-y divide-slate-100 rounded-xl border border-slate-100 bg-slate-50/70 px-3">
+                                                        <div className="flex items-center justify-between gap-3 py-2">
+                                                            <span className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600"><Star size={12} className="text-amber-500" />Average Score</span>
+                                                            <span className="text-xs font-bold tabular-nums text-slate-900">{selectedTeacher.average_rating.toFixed(2)} / 5.0</span>
+                                                        </div>
+                                                        <div className="flex items-center justify-between gap-3 py-2">
+                                                            <span className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600"><Activity size={12} className="text-slate-400" />Standard Deviation</span>
+                                                            <span className="text-xs font-bold tabular-nums text-slate-900">{selectedTeacher.std_deviation != null ? selectedTeacher.std_deviation.toFixed(2) : 'Unavailable'}</span>
+                                                        </div>
+                                                        <div className="flex items-center justify-between gap-3 py-2">
+                                                            <span className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600"><Target size={12} className="text-indigo-400" />Rating Consistency</span>
+                                                            <span className="text-xs font-bold text-slate-900 text-right">
+                                                                {selectedTeacher.rating_consistency ?? 'Unavailable'}
+                                                                {selectedTeacher.consistency_threshold != null && selectedTeacher.rating_consistency
+                                                                    ? <span className="block text-[10px] font-medium text-slate-500">σ ≤ {selectedTeacher.consistency_threshold.toFixed(2)} is high</span>
+                                                                    : null}
+                                                            </span>
+                                                        </div>
+                                                        <div className="flex items-center justify-between gap-3 py-2">
+                                                            <span className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600"><Award size={12} className="text-emerald-500" />Final Classification</span>
+                                                            <span className={cn(
+                                                                "text-xs font-black",
+                                                                selectedTeacher.category === 'Excellent' ? 'text-emerald-700' :
+                                                                    selectedTeacher.category === 'Good' ? 'text-blue-700' :
+                                                                        selectedTeacher.category === 'Insufficient Data' ? 'text-purple-700' : 'text-rose-700'
+                                                            )}>{selectedTeacher.category}</span>
+                                                        </div>
+                                                    </div>
+                                                    {selectedTeacher.minimum_responses != null && (
+                                                        <p className="text-[10px] font-medium text-slate-500">
+                                                            {selectedTeacher.response_count} responses · {selectedTeacher.minimum_responses} required for classification
+                                                        </p>
+                                                    )}
+                                                    <div className="rounded-xl border border-indigo-100 bg-indigo-50/70 p-3">
+                                                        <p className="mb-1 text-[9px] font-black uppercase tracking-wider text-indigo-500">Rating explanation</p>
+                                                        <p className="text-xs leading-relaxed text-slate-600">
+                                                            {selectedTeacher.category_explanation || `The classification is ${selectedTeacher.category}. A detailed explanation is unavailable for this report.`}
+                                                        </p>
+                                                    </div>
+                                                </div>
+                                            </details>
                                         </div>
 
                                         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
@@ -929,7 +986,7 @@ export default function PerformanceReport() {
                             </div>
 
                             {/* Right Content: Detailed Stats */}
-                            <div className="flex-1 p-8 overflow-y-auto">
+                            <div className="min-h-0 flex-1 p-5 md:p-8 overflow-y-auto overscroll-contain [scrollbar-width:thin] [scrollbar-color:#cbd5e1_transparent]">
                                 <div className="flex justify-between items-start mb-8">
                                     <div>
                                         <h3 className="text-xl font-black text-slate-900">Performance Breakdown</h3>
@@ -990,11 +1047,7 @@ export default function PerformanceReport() {
                                             {/* Score Badge */}
                                             <div className={cn(
                                                 "flex-shrink-0 w-12 h-12 rounded-xl flex items-center justify-center text-lg font-black border-2",
-                                                value >= 4
-                                                    ? "bg-emerald-50 text-emerald-600 border-emerald-200"
-                                                    : value >= 2
-                                                        ? "bg-blue-50 text-blue-600 border-blue-200"
-                                                        : "bg-rose-50 text-rose-600 border-rose-200"
+                                                getRatingPresentation(value).scoreClass
                                             )}>
                                                 {value}
                                             </div>
@@ -1008,20 +1061,10 @@ export default function PerformanceReport() {
                                                 </p>
                                                 <div className="mt-2 flex items-center gap-1.5 flex-wrap">
                                                     {(() => {
-                                                        const globalStat = summary?.global_question_stats?.[key];
-                                                        const threshold = globalStat ? globalStat.threshold : 0;
-                                                        if (value < threshold) {
-                                                            return (
-                                                                <span className="text-[10px] font-bold text-rose-500 bg-rose-50 px-2 py-0.5 rounded-full border border-rose-100 flex items-center gap-1">
-                                                                    <X size={10} />
-                                                                    Need Improvement
-                                                                </span>
-                                                            );
-                                                        }
+                                                        const rating = getRatingPresentation(value);
                                                         return (
-                                                            <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-100 flex items-center gap-1">
-                                                                <Check size={10} />
-                                                                Good
+                                                            <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full border", rating.badgeClass)}>
+                                                                {rating.category}
                                                             </span>
                                                         );
                                                     })()}
@@ -1030,9 +1073,7 @@ export default function PerformanceReport() {
                                             {/* Score bar */}
                                             <div className="flex-shrink-0 w-20 h-2 bg-slate-100 rounded-full overflow-hidden">
                                                 <div
-                                                    className={cn("h-full rounded-full transition-all",
-                                                        value >= 4 ? "bg-emerald-400" : value >= 2 ? "bg-blue-400" : "bg-rose-400"
-                                                    )}
+                                                    className={cn("h-full rounded-full transition-all", getRatingPresentation(value).progressClass)}
                                                     style={{ width: `${(value / 5) * 100}%` }}
                                                 />
                                             </div>

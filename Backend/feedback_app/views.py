@@ -1408,6 +1408,51 @@ def _get_category(avg, response_count, std):
     else:
         return "Need Improvement"
 
+
+def _get_category_explanation(avg, response_count, std, category):
+    """Provide a clear, user-friendly explanation of the teacher's rating."""
+
+    if category == "Insufficient Data":
+        return (
+            f"This report has {response_count} feedback responses. "
+            f"At least {MIN_RESPONSES} responses are needed to provide "
+            "a reliable performance rating."
+        )
+
+    if category == "Excellent":
+        return (
+            "Excellent performance! The average rating is 4.0 or above, "
+            "and student feedback is highly consistent, with a standard "
+            "deviation of 1.0 or less."
+        )
+
+    if category == "Good" and avg >= 4.0:
+        return (
+            "The average rating is 4.0 or above, showing strong performance. "
+            "However, student feedback varies considerably, with a standard "
+            "deviation above 1.0. Greater consistency in student experiences "
+            "would help achieve an Excellent rating."
+        )
+
+    if category == "Good":
+        return (
+            "The average rating is 2.5 or above, indicating good performance. "
+            "However, there is still room to improve and reach the Excellent "
+            "rating level of 4.0."
+        )
+
+    if category == "Need Improvement":
+        return (
+            "The average rating is below 2.5, indicating that improvement "
+            "is needed. Focusing on teaching effectiveness, student engagement, "
+            "and addressing student concerns can help improve performance."
+        )
+
+    return (
+        "The rating reflects the overall evaluation of student feedback "
+        "and the consistency of their responses."
+    )
+
 @csrf_exempt
 @require_GET
 @jwt_hod_or_admin_required
@@ -1530,6 +1575,9 @@ def admin_teacher_report(request):
 
             # Categorize using std_dev-aware logic
             category = _get_category(overall_avg, rcount, std)
+            category_explanation = _get_category_explanation(
+                overall_avg, rcount, std, category
+            )
             
             if category == "Excellent":
                 summary['excellent'] += 1
@@ -1549,6 +1597,10 @@ def admin_teacher_report(request):
                 'response_count': rcount,
                 'category': category,
                 'std_deviation': std,
+                'rating_consistency': 'High' if std <= 1.0 else 'Low',
+                'consistency_threshold': 1.0,
+                'minimum_responses': MIN_RESPONSES,
+                'category_explanation': category_explanation,
                 'question_stats': question_stats
             })
             
