@@ -17,36 +17,17 @@ import {
 } from "@/components/ui/Select";
 import { Toast, ToastType } from '@/components/ui/Toast';
 import { cn } from '@/lib/utils';
+import {
+  ACADEMIC_SESSION_PERIODS,
+  AcademicSessionPeriod,
+  buildAcademicSession,
+  getAcademicYearOptions,
+  parseAcademicSession,
+  getDefaultAcademicSession,
+} from '@/lib/academicSession';
 import { Suspense } from 'react';
 
-// ─── AcademicSession helpers ──────────────────────────────────────────────────
-const LOGIN_MONTHS_FULL = [
-  'January','February','March','April','May','June',
-  'July','August','September','October','November','December',
-];
-const LOGIN_MONTH_ABBR: Record<string, string> = {
-  January:'Jan', February:'Feb', March:'Mar', April:'Apr',
-  May:'May', June:'Jun', July:'Jul', August:'Aug',
-  September:'Sep', October:'Oct', November:'Nov', December:'Dec',
-};
-const LOGIN_FULL_FROM_ABBR: Record<string, string> = Object.fromEntries(
-  Object.entries(LOGIN_MONTH_ABBR).map(([k,v]) => [v,k])
-);
-function loginBuildSession(sf: string, ef: string, yr: string) {
-  if (!sf || !ef || !yr) return '';
-  return `${LOGIN_MONTH_ABBR[sf]}-${LOGIN_MONTH_ABBR[ef]} ${yr}`;
-}
-function loginParseSession(raw: string) {
-  const m = raw.match(/^([A-Z][a-z]{2})-([A-Z][a-z]{2}) (\d{4})$/);
-  if (!m) return { sf: 'June', ef: 'December', yr: String(new Date().getFullYear()) };
-  return { sf: LOGIN_FULL_FROM_ABBR[m[1]] || 'June', ef: LOGIN_FULL_FROM_ABBR[m[2]] || 'December', yr: m[3] };
-}
-function loginYearOptions() {
-  const now = new Date().getFullYear();
-  return Array.from({ length: 8 }, (_, i) => String(now - 2 + i));
-}
-
-/** Compact 3-part AcademicSession selector for the student login form */
+// ─── AcademicSession selector ────────────────────────────────────────────────
 function LoginSessionSelector({
   value,
   onChange,
@@ -56,56 +37,45 @@ function LoginSessionSelector({
   onChange: (v: string) => void;
   locked: boolean;
 }) {
-  const init = loginParseSession(value);
-  const [sf, setSf] = React.useState(init.sf);
-  const [ef, setEf] = React.useState(init.ef);
-  const [yr, setYr] = React.useState(init.yr);
-  const [err, setErr] = React.useState('');
+  const init = parseAcademicSession(value);
+  const [period, setPeriod] = React.useState<AcademicSessionPeriod | ''>(init.period);
+  const [yr, setYr] = React.useState(init.year);
 
   React.useEffect(() => {
-    const p = loginParseSession(value);
-    setSf(p.sf); setEf(p.ef); setYr(p.yr);
+    const parsed = parseAcademicSession(value);
+    setPeriod(parsed.period);
+    setYr(parsed.year);
   }, [value]);
 
-  const commit = (a: string, b: string, c: string) => {
-    const si = LOGIN_MONTHS_FULL.indexOf(a);
-    const ei = LOGIN_MONTHS_FULL.indexOf(b);
-    if (si >= ei) { setErr('End month must be after the start month.'); return; }
-    setErr('');
-    onChange(loginBuildSession(a, b, c));
+  const commit = (nextPeriod: AcademicSessionPeriod | '', nextYear: string) => {
+    const canonical = buildAcademicSession(nextPeriod, nextYear);
+    if (canonical) onChange(canonical);
   };
 
-  const preview = loginBuildSession(sf, ef, yr);
-  const valid   = LOGIN_MONTHS_FULL.indexOf(sf) < LOGIN_MONTHS_FULL.indexOf(ef);
+  const preview = buildAcademicSession(period, yr);
+  const legacyValue = Boolean(value) && !init.period;
   const triggerCls = "bg-white/5 border-white/20 text-white focus:ring-blue-500/50 text-sm h-10";
-  const years = loginYearOptions();
+  const years = getAcademicYearOptions();
 
   return (
     <div className="space-y-1.5">
-      <div className="grid grid-cols-[1fr_auto_1fr_auto_1fr] items-center gap-1.5">
-        <Select value={sf} onValueChange={v => { setSf(v); commit(v, ef, yr); }} disabled={locked}>
-          <SelectTrigger className={triggerCls}><SelectValue placeholder="Start" /></SelectTrigger>
+      <div className="grid grid-cols-[minmax(0,1.8fr)_minmax(0,1fr)] items-center gap-1.5">
+        <Select value={period} onValueChange={v => { const next = v as AcademicSessionPeriod; setPeriod(next); commit(next, yr); }} disabled={locked}>
+          <SelectTrigger className={triggerCls}><SelectValue placeholder="Academic Session" /></SelectTrigger>
           <SelectContent>
-            {LOGIN_MONTHS_FULL.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}
+            <SelectItem value={ACADEMIC_SESSION_PERIODS[0]}>January – June (Jan-Jun)</SelectItem>
+            <SelectItem value={ACADEMIC_SESSION_PERIODS[1]}>July – December (Jul-Dec)</SelectItem>
           </SelectContent>
         </Select>
-        <span className="text-slate-400 text-xs font-bold text-center">–</span>
-        <Select value={ef} onValueChange={v => { setEf(v); commit(sf, v, yr); }} disabled={locked}>
-          <SelectTrigger className={triggerCls}><SelectValue placeholder="End" /></SelectTrigger>
-          <SelectContent>
-            {LOGIN_MONTHS_FULL.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}
-          </SelectContent>
-        </Select>
-        <span className="text-slate-400 text-xs"></span>
-        <Select value={yr} onValueChange={v => { setYr(v); commit(sf, ef, v); }} disabled={locked}>
+        <Select value={yr} onValueChange={v => { setYr(v); commit(period, v); }} disabled={locked}>
           <SelectTrigger className={triggerCls}><SelectValue placeholder="Year" /></SelectTrigger>
           <SelectContent>
             {years.map(y => <SelectItem key={y} value={y}>{y}</SelectItem>)}
           </SelectContent>
         </Select>
       </div>
-      {err && <p className="text-xs font-semibold text-red-400">⚠ {err}</p>}
-      {preview && valid && (
+      {legacyValue && <p className="text-xs font-semibold text-amber-300">This existing link uses legacy session “{value}”. Use the allocation’s stored session while this link remains active.</p>}
+      {preview && (
         <p className="text-xs font-bold text-blue-300 mt-1">
           Session: <span className="text-white">{preview}</span>
         </p>
@@ -123,7 +93,7 @@ function LoginContent() {
   const [showInstructions, setShowInstructions] = useState(false);
 
   // Student Fields
-  const [session, setSession] = useState('Jun-Dec 2026');
+  const [session, setSession] = useState(getDefaultAcademicSession());
   const [branch, setBranch] = useState('');
   const [year, setYear] = useState('');
   const [semester, setSemester] = useState('');

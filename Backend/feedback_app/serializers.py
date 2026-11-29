@@ -3,6 +3,7 @@ from django.utils import timezone
 from django import forms
 from datetime import date
 from feedback_app.models import Academic_Subject, Faculty_Teacher, Academic_Allocation, StaffUser
+from feedback_app.academic_sessions import normalize_academic_session
 
 
 class LoginSerializer(forms.Form):
@@ -142,10 +143,10 @@ class AcademicAllocationSerializer(serializers.ModelSerializer):
         return value
 
     def validate_AcademicSession(self, value):
-        import re
-        if not re.match(r'^[A-Z][a-z]{2}-[A-Z][a-z]{2} \d{4}$', value):
-            raise serializers.ValidationError("Academic Session must be in the format 'MMM-MMM YYYY' (e.g., Jun-Dec 2026).")
-        return value
+        try:
+            return normalize_academic_session(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc)) from exc
 
 class StaffUserSerializer(serializers.ModelSerializer):
     class Meta:

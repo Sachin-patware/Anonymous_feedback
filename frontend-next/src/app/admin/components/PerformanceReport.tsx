@@ -19,6 +19,20 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import DateRangeSelector from './DateRangeSelector';
 
+interface SubjectPerformanceStat {
+    subject_code: string;
+    subject_name: string;
+    average_rating: number;
+    response_count: number;
+    category: string;
+    std_deviation: number | null;
+    rating_consistency: string;
+    consistency_threshold: number;
+    minimum_responses: number;
+    category_explanation: string;
+    question_stats: Record<string, number>;
+}
+
 interface TeacherStat {
     teacher_id: string;
     full_name: string;
@@ -30,6 +44,7 @@ interface TeacherStat {
     consistency_threshold?: number;
     minimum_responses?: number;
     category_explanation?: string;
+    subject_performance?: SubjectPerformanceStat[];
     question_stats: {
         q1: number; q2: number; q3: number; q4: number; q5: number;
         q6: number; q7: number; q8: number; q9: number; q10: number;
@@ -273,94 +288,133 @@ export default function PerformanceReport() {
 
     const handleExportTeacherPDF = (teacher: TeacherStat) => {
         const doc = new jsPDF();
+        const getLastTableY = () => (doc as jsPDF & { lastAutoTable: { finalY: number } }).lastAutoTable.finalY;
 
-        // Header
-        doc.setFontSize(22);
-        doc.setTextColor(67, 56, 202); // indigo-700
-        doc.text("Teacher Performance Report", 14, 25);
+        const pageWidth = doc.internal.pageSize.getWidth();
+        const categoryColors: Record<string, [number, number, number]> = {
+            Excellent: [5, 150, 105],
+            Good: [37, 99, 235],
+            'Insufficient Data': [147, 51, 234],
+        };
+        const categoryColor = categoryColors[teacher.category] ?? [225, 29, 72];
+        const periodText = dateRange !== 'all_time' && appliedStart && appliedEnd
+            ? `${new Date(appliedStart).toLocaleDateString()} to ${new Date(appliedEnd).toLocaleDateString()}`
+            : 'All Time';
 
-        doc.setFontSize(10);
-        doc.setTextColor(100);
-        doc.text(`Generated on: ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString()}`, 14, 32);
+        // Report title and teacher profile header
+        doc.setFillColor(67, 56, 202);
+        doc.rect(0, 0, pageWidth, 5, 'F');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(21);
+        doc.setTextColor(30, 41, 59);
+        doc.text('Teacher Performance Report', 14, 22);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        doc.setTextColor(100, 116, 139);
+        doc.text(`Generated ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString()}  |  Period: ${periodText}`, 14, 29);
 
-        // Teacher Info Section
-        doc.setDrawColor(226, 232, 240); // slate-200
-        doc.line(14, 40, 196, 40);
+        doc.setFillColor(248, 250, 252);
+        doc.setDrawColor(226, 232, 240);
+        doc.roundedRect(14, 36, pageWidth - 28, 27, 3, 3, 'FD');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(14);
+        doc.setTextColor(15, 23, 42);
+        doc.text(teacher.full_name, 20, 47);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        doc.setTextColor(100, 116, 139);
+        doc.text(`Teacher ID: ${teacher.teacher_id}`, 20, 55);
+        const categoryWidth = Math.max(25, doc.getTextWidth(teacher.category) + 12);
+        doc.setFillColor(...categoryColor);
+        doc.roundedRect(pageWidth - 20 - categoryWidth, 42, categoryWidth, 11, 5, 5, 'F');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(9);
+        doc.setTextColor(255, 255, 255);
+        doc.text(teacher.category, pageWidth - 20 - categoryWidth / 2, 49.2, { align: 'center' });
 
-        doc.setFontSize(16);
-        doc.setTextColor(30, 41, 59); // slate-800
-        doc.text(teacher.full_name, 14, 52);
-
-        doc.setFontSize(11);
-        doc.setTextColor(100);
-        doc.text(`Teacher ID: ${teacher.teacher_id}`, 14, 60);
-
-        // Summary Stats Grid
+        // Compact performance summary
         autoTable(doc, {
             startY: 70,
-            head: [['Overall Rating', 'Total Feedbacks', 'Performance Category']],
-            body: [[
-                `${teacher.average_rating} / 5.0`,
-                teacher.response_count.toString(),
-                teacher.category
-            ]],
+            head: [['OVERALL RATING', 'TOTAL FEEDBACKS', 'PERFORMANCE CATEGORY']],
+            body: [[`${teacher.average_rating.toFixed(2)} / 5.0`, teacher.response_count.toString(), teacher.category]],
             theme: 'grid',
-            headStyles: { fillColor: [67, 56, 202] },
-            styles: { fontSize: 12, cellPadding: 5 }
+            headStyles: { fillColor: [67, 56, 202], textColor: 255, fontSize: 8, fontStyle: 'bold', halign: 'center' },
+            bodyStyles: { textColor: [30, 41, 59], fontSize: 12, fontStyle: 'bold', halign: 'center', cellPadding: 5 },
+            columnStyles: { 2: { textColor: categoryColor } },
+            styles: { lineColor: [226, 232, 240], lineWidth: 0.25 },
         });
 
-        const ratingDetailsY = (doc as any).lastAutoTable.finalY + 12;
+        let sectionY = getLastTableY() + 11;
+        doc.setFont('helvetica', 'bold');
         doc.setFontSize(14);
         doc.setTextColor(30, 41, 59);
-        doc.text("Why This Rating?", 14, ratingDetailsY);
+        doc.text('Why This Rating?', 14, sectionY);
+        doc.setDrawColor(199, 210, 254);
+        doc.setLineWidth(0.7);
+        doc.line(14, sectionY + 3, pageWidth - 14, sectionY + 3);
         autoTable(doc, {
-            startY: ratingDetailsY + 4,
+            startY: sectionY + 6,
             body: [
                 ['Average Score', `${teacher.average_rating.toFixed(2)} / 5.0`],
                 ['Standard Deviation', teacher.std_deviation != null ? teacher.std_deviation.toFixed(2) : 'Unavailable'],
-                ['Rating Consistency', teacher.rating_consistency ?? 'Unavailable'],
+                ['Rating Consistency', `${teacher.rating_consistency ?? 'Unavailable'}${teacher.consistency_threshold != null && teacher.rating_consistency ? ` (std. dev. threshold: ${teacher.consistency_threshold.toFixed(2)})` : ''}`],
                 ['Final Classification', teacher.category],
             ],
             theme: 'grid',
-            styles: { fontSize: 10, cellPadding: 3, textColor: [51, 65, 85] },
-            columnStyles: { 0: { cellWidth: 75, fontStyle: 'bold' }, 1: { cellWidth: 107 } },
-            alternateRowStyles: { fillColor: [248, 250, 252] },
+            styles: { fontSize: 9, cellPadding: 3.2, textColor: [51, 65, 85], lineColor: [226, 232, 240], lineWidth: 0.2 },
+            columnStyles: { 0: { cellWidth: 72, fontStyle: 'bold', fillColor: [248, 250, 252] }, 1: { cellWidth: pageWidth - 100 } },
+            didParseCell: (data) => {
+                if (data.section === 'body' && data.column.index === 1 && data.row.index === 3) {
+                    data.cell.styles.textColor = categoryColor;
+                    data.cell.styles.fontStyle = 'bold';
+                }
+            },
         });
         const explanation = teacher.category_explanation || `The classification is ${teacher.category}. A detailed explanation is unavailable for this report.`;
         autoTable(doc, {
-            startY: (doc as any).lastAutoTable.finalY + 5,
+            startY: getLastTableY() + 4,
             body: [[explanation]],
             theme: 'plain',
-            styles: { fontSize: 9, cellPadding: 4, textColor: [71, 85, 105], fillColor: [238, 242, 255], overflow: 'linebreak' },
+            styles: { fontSize: 9, cellPadding: 5, textColor: [71, 85, 105], fillColor: [238, 242, 255], overflow: 'linebreak', lineColor: [199, 210, 254], lineWidth: 0.3 },
             margin: { left: 14, right: 14 },
         });
 
-        // Detailed Parameters Table
+        // Detailed parameter scorecard
+        sectionY = getLastTableY() + 12;
+        if (sectionY > 260) {
+            doc.addPage();
+            sectionY = 20;
+        }
+        doc.setFont('helvetica', 'bold');
         doc.setFontSize(14);
         doc.setTextColor(30, 41, 59);
-        doc.text("Performance Breakdown", 14, (doc as any).lastAutoTable.finalY + 15);
+        doc.text('Performance Breakdown', 14, sectionY);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        doc.setTextColor(100, 116, 139);
+        doc.text('Scores across the 10 evaluation parameters', 14, sectionY + 6);
 
         const parametersBody = Object.entries(teacher.question_stats).map(([key, value]) => {
             const rating = getRatingPresentation(value);
             return [
                 QUESTION_LABELS[key] || key,
-                value.toString(),
+                `${Number(value).toFixed(2)} / 5.0`,
                 rating.category,
                 rating.color,
             ];
         });
 
         autoTable(doc, {
-            startY: (doc as any).lastAutoTable.finalY + 20,
-            head: [['Evaluation Parameter', 'Score (Out of 5)', 'Rating']],
+            startY: sectionY + 10,
+            head: [['EVALUATION PARAMETER', 'SCORE', 'VERDICT']],
             body: parametersBody,
-            headStyles: { fillColor: [79, 70, 229] }, // indigo-600
-            alternateRowStyles: { fillColor: [249, 250, 251] },
-            styles: { minCellHeight: 12, valign: 'middle' },
+            headStyles: { fillColor: [67, 56, 202], textColor: 255, fontSize: 8, fontStyle: 'bold' },
+            alternateRowStyles: { fillColor: [248, 250, 252] },
+            styles: { minCellHeight: 12, valign: 'middle', fontSize: 8.5, cellPadding: 3, lineColor: [226, 232, 240], lineWidth: 0.2 },
             columnStyles: {
-                0: { cellWidth: 105 },
-                1: { cellWidth: 40, halign: 'center' },
-                2: { cellWidth: 35, halign: 'center' }
+                0: { cellWidth: 112 },
+                1: { cellWidth: 40, halign: 'center', fontStyle: 'bold' },
+                2: { cellWidth: 28, halign: 'center' }
             },
             didParseCell: (data) => {
                 if (data.section === 'body' && data.column.index === 2) {
@@ -371,6 +425,115 @@ export default function PerformanceReport() {
                 }
             }
         });
+
+        const subjectReports = teacher.subject_performance ?? [];
+        if (subjectReports.length > 0) {
+            let subjectY = getLastTableY() + 12;
+            if (subjectY > 255) {
+                doc.addPage();
+                subjectY = 20;
+            }
+            doc.setFont('helvetica', 'bold');
+            doc.setFontSize(14);
+            doc.setTextColor(30, 41, 59);
+            doc.text('Subject Performance Comparison', 14, subjectY);
+            subjectY += 8;
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(8);
+            doc.setTextColor(100, 116, 139);
+            doc.text('Average rating by subject (scale: 0 to 5)', 14, subjectY);
+            subjectY += 5;
+
+            for (const subject of subjectReports) {
+                if (subjectY > 270) {
+                    doc.addPage();
+                    subjectY = 20;
+                }
+                const label = `${subject.subject_name} (${subject.subject_code})`;
+                doc.setFont('helvetica', 'normal');
+                doc.setFontSize(8);
+                doc.setTextColor(51, 65, 85);
+                doc.text(label.length > 37 ? `${label.slice(0, 34)}...` : label, 14, subjectY + 4);
+                doc.setFillColor(241, 245, 249);
+                doc.roundedRect(76, subjectY, 93, 6, 2, 2, 'F');
+                const [barR, barG, barB] = categoryColors[subject.category] ?? [100, 116, 139];
+                doc.setFillColor(barR, barG, barB);
+                doc.roundedRect(76, subjectY, Math.max(1, 93 * Math.min(5, Math.max(0, subject.average_rating)) / 5), 6, 2, 2, 'F');
+                doc.setFont('helvetica', 'bold');
+                doc.text(`${subject.average_rating.toFixed(2)} / 5.0`, 173, subjectY + 4.5);
+                subjectY += 10;
+            }
+
+            for (const subject of subjectReports) {
+                if (subjectY > 220) {
+                    doc.addPage();
+                    subjectY = 20;
+                }
+                doc.setFont('helvetica', 'bold');
+                doc.setFontSize(11);
+                doc.setTextColor(30, 41, 59);
+                doc.text(`${subject.subject_name} (${subject.subject_code})`, 14, subjectY);
+                autoTable(doc, {
+                    startY: subjectY + 3,
+                    body: [
+                        ['Average Score', `${subject.average_rating.toFixed(2)} / 5.0`],
+                        ['Standard Deviation', subject.std_deviation != null ? subject.std_deviation.toFixed(2) : 'Unavailable'],
+                        ['Rating Consistency', subject.rating_consistency],
+                        ['Feedback Responses', `${subject.response_count} (${subject.minimum_responses} required)`],
+                        ['Final Classification', subject.category],
+                    ],
+                    theme: 'grid',
+                    styles: { fontSize: 8, cellPadding: 2.5, textColor: [51, 65, 85], lineColor: [226, 232, 240], lineWidth: 0.2 },
+                    columnStyles: { 0: { cellWidth: 55, fontStyle: 'bold', fillColor: [248, 250, 252] }, 1: { cellWidth: 124 } },
+                });
+                autoTable(doc, {
+                    startY: getLastTableY() + 3,
+                    body: [[subject.category_explanation]],
+                    theme: 'plain',
+                    styles: { fontSize: 8, cellPadding: 4, textColor: [71, 85, 105], fillColor: [238, 242, 255], overflow: 'linebreak' },
+                    margin: { left: 14, right: 14 },
+                });
+                if (subject.response_count > 0) {
+                    const questionRows = Object.entries(subject.question_stats).map(([key, value]) => [
+                        QUESTION_LABELS[key] || key,
+                        `${value.toFixed(2)} / 5.0`,
+                        getRatingPresentation(value).category,
+                    ]);
+                    autoTable(doc, {
+                        startY: getLastTableY() + 3,
+                        head: [['Evaluation Parameter', 'Score', 'Verdict']],
+                        body: questionRows,
+                        theme: 'grid',
+                        headStyles: { fillColor: [79, 70, 229], fontSize: 7 },
+                        styles: { fontSize: 7, cellPadding: 2, lineColor: [226, 232, 240], lineWidth: 0.2 },
+                        columnStyles: { 0: { cellWidth: 118 }, 1: { cellWidth: 32, halign: 'center' }, 2: { cellWidth: 29, halign: 'center' } },
+                        didParseCell: (data) => {
+                            if (data.section === 'body' && data.column.index === 2) {
+                                const ratingColor = getRatingPresentation(subject.question_stats[`q${data.row.index + 1}`] ?? 0).color;
+                                const [red, green, blue] = ratingColor.match(/[\da-f]{2}/gi)?.map((part) => parseInt(part, 16)) ?? [15, 23, 42];
+                                data.cell.styles.textColor = [red, green, blue];
+                                data.cell.styles.fontStyle = 'bold';
+                            }
+                        },
+                    });
+                }
+                subjectY = getLastTableY() + 10;
+            }
+        }
+
+        const pageCount = doc.getNumberOfPages();
+        for (let page = 1; page <= pageCount; page++) {
+            doc.setPage(page);
+            const footerY = doc.internal.pageSize.getHeight() - 10;
+            doc.setDrawColor(226, 232, 240);
+            doc.setLineWidth(0.3);
+            doc.line(14, footerY - 4, pageWidth - 14, footerY - 4);
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(8);
+            doc.setTextColor(148, 163, 184);
+            doc.text('Teacher Performance Report', 14, footerY);
+            doc.text(`Page ${page} of ${pageCount}`, pageWidth - 14, footerY, { align: 'right' });
+        }
 
         doc.save(`Teacher_Report_${teacher.full_name.replace(/\s+/g, '_')}.pdf`);
     };
@@ -490,6 +653,38 @@ export default function PerformanceReport() {
             `;
         }).join('');
 
+        const subjectReports = teacher.subject_performance ?? [];
+        const subjectComparisonRows = subjectReports.map((subject) => {
+            const rating = getRatingPresentation(subject.average_rating);
+            return `<tr>
+                <td>${subject.subject_name}</td>
+                <td style="text-align:center; font-family:monospace;">${subject.subject_code}</td>
+                <td style="text-align:center; font-weight:bold;">${subject.average_rating.toFixed(2)} / 5.0</td>
+                <td style="text-align:center;">${subject.response_count}</td>
+                <td style="text-align:center; color:${COLORS[subject.category] ?? rating.color}; font-weight:bold;">${subject.category}</td>
+            </tr>`;
+        }).join('');
+        const subjectDetailSections = subjectReports.map((subject) => {
+            const subjectParameterRows = Object.entries(subject.question_stats).map(([key, value]) => {
+                const rating = getRatingPresentation(value);
+                return `<tr>
+                    <td>${QUESTION_LABELS[key] || key}</td>
+                    <td style="text-align:center; font-weight:bold;">${value.toFixed(2)} / 5.0</td>
+                    <td style="text-align:center; color:${rating.color}; font-weight:bold;">${rating.category}</td>
+                </tr>`;
+            }).join('');
+            return `<h3>${subject.subject_name} (${subject.subject_code})</h3>
+                <table class="grid-table"><tbody>
+                    <tr><td><strong>Average Score</strong></td><td>${subject.average_rating.toFixed(2)} / 5.0</td></tr>
+                    <tr><td><strong>Standard Deviation</strong></td><td>${subject.std_deviation != null ? subject.std_deviation.toFixed(2) : 'Unavailable'}</td></tr>
+                    <tr><td><strong>Rating Consistency</strong></td><td>${subject.rating_consistency}</td></tr>
+                    <tr><td><strong>Feedback Responses</strong></td><td>${subject.response_count} (${subject.minimum_responses} required)</td></tr>
+                    <tr><td><strong>Final Classification</strong></td><td>${subject.category}</td></tr>
+                </tbody></table>
+                <p style="background:#eef2ff; border:1px solid #c7d2fe; padding:12px; line-height:1.5;">${subject.category_explanation}</p>
+                ${subject.response_count > 0 ? `<table class="grid-table"><thead><tr><th>Evaluation Parameter</th><th>Score</th><th>Verdict</th></tr></thead><tbody>${subjectParameterRows}</tbody></table>` : '<p>No feedback was received for this subject in the selected period.</p>'}`;
+        }).join('');
+
         const htmlContent = `
             <html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'>
             <head>
@@ -556,6 +751,13 @@ export default function PerformanceReport() {
                     <strong style="color: #6366f1;">Rating explanation</strong><br>
                     ${teacher.category_explanation || `The classification is ${teacher.category}. A detailed explanation is unavailable for this report.`}
                 </p>
+
+                <h2>Subject-wise Performance</h2>
+                ${subjectReports.length > 0 ? `
+                    <h3>Subject Performance Comparison</h3>
+                    <table class="grid-table"><thead><tr><th>Subject</th><th>Code</th><th>Average Rating</th><th>Responses</th><th>Classification</th></tr></thead><tbody>${subjectComparisonRows}</tbody></table>
+                    ${subjectDetailSections}
+                ` : '<p>No subject allocation data is available for this teacher.</p>'}
 
                 <h2>Performance Breakdown (10 Evaluation Parameters)</h2>
                 <table class="grid-table">
@@ -986,11 +1188,11 @@ export default function PerformanceReport() {
                             </div>
 
                             {/* Right Content: Detailed Stats */}
-                            <div className="min-h-0 flex-1 p-5 md:p-8 overflow-y-auto overscroll-contain [scrollbar-width:thin] [scrollbar-color:#cbd5e1_transparent]">
-                                <div className="flex justify-between items-start mb-8">
+                            <div className="min-h-0 flex flex-1 flex-col p-5 md:p-8 overflow-y-auto overscroll-contain [scrollbar-width:thin] [scrollbar-color:#cbd5e1_transparent]">
+                                <div className="order-0 mb-6 flex justify-between items-start">
                                     <div>
-                                        <h3 className="text-xl font-black text-slate-900">Performance Breakdown</h3>
-                                        <p className="text-sm text-slate-500">Detailed scores across 10 evaluation parameters</p>
+                                        <h3 className="text-xl font-black text-slate-900">Teacher Performance Report</h3>
+                                        <p className="text-sm text-slate-500">Overall summary and subject-level analysis</p>
                                     </div>
                                     <div className="flex items-center gap-2">
                                         <button
@@ -1017,6 +1219,11 @@ export default function PerformanceReport() {
                                 </div>
 
                                 {/* Radar Chart for Parameters */}
+                                <section className="order-2">
+                                    <div className="mb-3">
+                                        <h3 className="text-lg font-black text-slate-900">Overall Performance Breakdown</h3>
+                                        <p className="text-sm text-slate-500">Combined scores across all subjects and 10 evaluation parameters</p>
+                                    </div>
                                 <div className="h-[400px] w-full mb-8 bg-gradient-to-br from-slate-50/50 to-indigo-50/20 rounded-3xl p-4 border border-slate-100 shadow-inner">
                                     <ResponsiveContainer width="100%" height="100%">
                                         <RadarChart cx="50%" cy="50%" outerRadius="80%" data={getRadarData(selectedTeacher)}>
@@ -1080,6 +1287,110 @@ export default function PerformanceReport() {
                                         </div>
                                     ))}
                                 </div>
+                                </section>
+
+                                {/* Subject-wise analysis */}
+                                <section className="order-1 mt-1 border-b border-slate-200 pb-7">
+                                    <div className="mb-4">
+                                        <h3 className="text-xl font-black text-slate-900">Subject-wise Performance</h3>
+                                        <p className="mt-1 text-sm text-slate-500">Compare each subject independently to spot areas that need attention.</p>
+                                    </div>
+
+                                    {(selectedTeacher.subject_performance?.length ?? 0) > 0 ? (
+                                        <>
+                                            <div className="mb-5 rounded-2xl border border-slate-100 bg-slate-50/70 p-4">
+                                                <div className="mb-2 flex items-center justify-between gap-3">
+                                                    <h4 className="text-sm font-bold text-slate-700">Subject Performance Comparison</h4>
+                                                    <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Average rating / 5.0</span>
+                                                </div>
+                                                <div style={{ height: Math.max(150, (selectedTeacher.subject_performance?.length ?? 0) * 48) }} className="w-full">
+                                                    <ResponsiveContainer width="100%" height="100%">
+                                                        <BarChart
+                                                            data={selectedTeacher.subject_performance}
+                                                            layout="vertical"
+                                                            margin={{ top: 4, right: 18, left: 8, bottom: 4 }}
+                                                        >
+                                                            <CartesianGrid horizontal={false} stroke="#e2e8f0" />
+                                                            <XAxis type="number" domain={[0, 5]} tick={{ fill: '#64748b', fontSize: 10 }} />
+                                                            <YAxis type="category" dataKey="subject_name" width={118} tick={{ fill: '#475569', fontSize: 10, fontWeight: 600 }} />
+                                                            <Tooltip
+                                                                formatter={(value) => [`${Number(value ?? 0).toFixed(2)} / 5.0`, 'Average rating']}
+                                                                labelFormatter={(label, payload) => payload?.[0]?.payload?.subject_code ? `${label} (${payload[0].payload.subject_code})` : label}
+                                                                contentStyle={{ borderRadius: 12, border: '1px solid #e2e8f0', boxShadow: '0 8px 20px -8px rgba(15,23,42,.2)' }}
+                                                            />
+                                                            <Bar dataKey="average_rating" name="Average rating" radius={[0, 6, 6, 0]} maxBarSize={24}>
+                                                                {(selectedTeacher.subject_performance ?? []).map((subject) => (
+                                                                    <Cell key={subject.subject_code} fill={COLORS[subject.category] ?? '#64748b'} />
+                                                                ))}
+                                                            </Bar>
+                                                        </BarChart>
+                                                    </ResponsiveContainer>
+                                                </div>
+                                            </div>
+
+                                            <div className="space-y-3">
+                                                {(selectedTeacher.subject_performance ?? []).map((subject) => (
+                                                    <details key={subject.subject_code} className="group rounded-2xl border border-slate-200 bg-white shadow-sm open:border-indigo-200">
+                                                        <summary className="flex cursor-pointer list-none items-center justify-between gap-4 p-4 [&::-webkit-details-marker]:hidden">
+                                                            <div className="min-w-0">
+                                                                <div className="flex flex-wrap items-center gap-2">
+                                                                    <span className="font-bold text-slate-800">{subject.subject_name}</span>
+                                                                    <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-500">{subject.subject_code}</span>
+                                                                </div>
+                                                                <span className="mt-1 block text-xs text-slate-500">{subject.response_count} feedback responses</span>
+                                                            </div>
+                                                            <div className="flex shrink-0 items-center gap-3">
+                                                                <div className="text-right">
+                                                                    <span className="block text-lg font-black tabular-nums text-slate-900">{subject.average_rating.toFixed(2)}<span className="text-xs font-bold text-slate-400"> / 5.0</span></span>
+                                                                    <span className={cn("text-[10px] font-bold", subject.category === 'Excellent' ? 'text-emerald-700' : subject.category === 'Good' ? 'text-blue-700' : subject.category === 'Insufficient Data' ? 'text-purple-700' : 'text-rose-700')}>{subject.category}</span>
+                                                                </div>
+                                                                <ChevronDown size={16} className="text-slate-400 transition-transform group-open:rotate-180" />
+                                                            </div>
+                                                        </summary>
+                                                        <div className="border-t border-slate-100 px-4 pb-4 pt-3">
+                                                            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                                                                <div className="rounded-lg bg-slate-50 p-2"><p className="text-[10px] text-slate-500">Average</p><p className="text-sm font-bold text-slate-800">{subject.average_rating.toFixed(2)} / 5.0</p></div>
+                                                                <div className="rounded-lg bg-slate-50 p-2"><p className="text-[10px] text-slate-500">Std. deviation</p><p className="text-sm font-bold text-slate-800">{subject.std_deviation != null ? subject.std_deviation.toFixed(2) : 'Unavailable'}</p></div>
+                                                                <div className="rounded-lg bg-slate-50 p-2"><p className="text-[10px] text-slate-500">Consistency</p><p className="text-sm font-bold text-slate-800">{subject.rating_consistency}</p></div>
+                                                                <div className="rounded-lg bg-slate-50 p-2"><p className="text-[10px] text-slate-500">Responses</p><p className="text-sm font-bold text-slate-800">{subject.response_count} / {subject.minimum_responses} required</p></div>
+                                                            </div>
+                                                            <details className="mt-3 rounded-xl border border-indigo-100 bg-indigo-50/60 p-3">
+                                                                <summary className="cursor-pointer text-xs font-bold text-indigo-700">Why this rating?</summary>
+                                                                <p className="mt-2 text-xs leading-relaxed text-slate-600">{subject.category_explanation}</p>
+                                                            </details>
+                                                            <details className="mt-2 rounded-xl border border-slate-100 bg-white p-3">
+                                                                <summary className="cursor-pointer text-xs font-bold text-slate-700">View the 10 evaluation parameters</summary>
+                                                                {subject.response_count > 0 ? (
+                                                                    <div className="mt-3 space-y-2">
+                                                                        {Object.entries(subject.question_stats).map(([key, value]) => {
+                                                                            const rating = getRatingPresentation(value);
+                                                                            return (
+                                                                                <div key={key} className="flex items-center justify-between gap-3 border-b border-slate-100 py-2 last:border-0">
+                                                                                    <div className="min-w-0">
+                                                                                        <p className="text-xs font-semibold text-slate-700">{QUESTION_SHORT_LABELS[key] || key}</p>
+                                                                                        <p className="truncate text-[10px] text-slate-400">{QUESTION_LABELS[key] || key}</p>
+                                                                                    </div>
+                                                                                    <div className="flex shrink-0 items-center gap-2">
+                                                                                        <span className="text-xs font-bold tabular-nums text-slate-800">{value.toFixed(2)}</span>
+                                                                                        <span className={cn('rounded-full border px-2 py-0.5 text-[9px] font-bold', rating.badgeClass)}>{rating.category}</span>
+                                                                                    </div>
+                                                                                </div>
+                                                                            );
+                                                                        })}
+                                                                    </div>
+                                                                ) : (
+                                                                    <p className="mt-2 text-xs text-slate-500">No feedback was received for this subject in the selected period.</p>
+                                                                )}
+                                                            </details>
+                                                        </div>
+                                                    </details>
+                                                ))}
+                                            </div>
+                                        </>
+                                    ) : (
+                                        <p className="rounded-xl border border-slate-100 bg-slate-50 p-4 text-sm text-slate-500">No subject allocation data is available for this teacher.</p>
+                                    )}
+                                </section>
                             </div>
                         </motion.div>
                     </div>

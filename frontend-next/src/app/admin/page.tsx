@@ -7,6 +7,14 @@ import API_BASE_URL from '@/config';
 import { apiFetch } from '@/lib/api';
 import { Toast, ToastType } from '@/components/ui/Toast';
 import { cn } from '@/lib/utils';
+import {
+    ACADEMIC_SESSION_PERIODS,
+    AcademicSessionPeriod,
+    buildAcademicSession,
+    getAcademicYearOptions,
+    parseAcademicSession,
+    getDefaultAcademicSession,
+} from '@/lib/academicSession';
 import { motion } from 'framer-motion';
 import PerformanceReport from './components/PerformanceReport';
 import DateRangeSelector from './components/DateRangeSelector';
@@ -95,43 +103,6 @@ const formatDateTime = (dateStr: string | null | undefined) => {
 
 const MASKED_PASSWORD_VALUE = '********';
 
-// ─── Month helpers ────────────────────────────────────────────────────────────
-const MONTHS_FULL = [
-    'January','February','March','April','May','June',
-    'July','August','September','October','November','December',
-];
-const MONTH_ABBR: Record<string, string> = {
-    January:'Jan', February:'Feb', March:'Mar', April:'Apr',
-    May:'May', June:'Jun', July:'Jul', August:'Aug',
-    September:'Sep', October:'Oct', November:'Nov', December:'Dec',
-};
-const FULL_FROM_ABBR: Record<string, string> = Object.fromEntries(
-    Object.entries(MONTH_ABBR).map(([k, v]) => [v, k])
-);
-
-function buildSessionString(startFull: string, endFull: string, year: string): string {
-    if (!startFull || !endFull || !year) return '';
-    return `${MONTH_ABBR[startFull]}-${MONTH_ABBR[endFull]} ${year}`;
-}
-
-function parseSessionString(raw: string): { startFull: string; endFull: string; year: string } {
-    // e.g. "Jun-Dec 2026"
-    const m = raw.match(/^([A-Z][a-z]{2})-([A-Z][a-z]{2}) (\d{4})$/);
-    if (!m) return { startFull: '', endFull: '', year: '' };
-    return {
-        startFull: FULL_FROM_ABBR[m[1]] || '',
-        endFull:   FULL_FROM_ABBR[m[2]] || '',
-        year:      m[3],
-    };
-}
-
-function generateYearOptions(): string[] {
-    const now = new Date().getFullYear();
-    const years: string[] = [];
-    for (let y = now - 2; y <= now + 5; y++) years.push(String(y));
-    return years;
-}
-
 // ─── AcademicSessionInput ─────────────────────────────────────────────────────
 const AcademicSessionInput = ({
     value,
@@ -140,75 +111,42 @@ const AcademicSessionInput = ({
     value: string;
     onChange: (val: string) => void;
 }) => {
-    const parsed = parseSessionString(value || '');
-    const [startFull, setStartFull] = React.useState(parsed.startFull || 'June');
-    const [endFull,   setEndFull]   = React.useState(parsed.endFull   || 'December');
-    const [year,      setYear]      = React.useState(parsed.year      || String(new Date().getFullYear()));
-    const [error,     setError]     = React.useState('');
-
-    // Sync internal state when external value changes and propagate initial default if value is empty
+    const parsed = parseAcademicSession(value || '');
+    const [period, setPeriod] = React.useState<AcademicSessionPeriod | ''>(parsed.period);
+    const [year, setYear] = React.useState(parsed.year);
     React.useEffect(() => {
-        if (!value) {
-            const defaultStr = buildSessionString(startFull, endFull, year);
-            if (MONTHS_FULL.indexOf(startFull) < MONTHS_FULL.indexOf(endFull)) {
-                onChange(defaultStr);
-            }
-        } else {
-            const p = parseSessionString(value);
-            if (p.startFull) setStartFull(p.startFull);
-            if (p.endFull)   setEndFull(p.endFull);
-            if (p.year)      setYear(p.year);
-        }
+        const next = parseAcademicSession(value || '');
+        setPeriod(next.period);
+        setYear(next.year);
     }, [value]);
 
-    const commit = (sf: string, ef: string, yr: string) => {
-        const startIdx = MONTHS_FULL.indexOf(sf);
-        const endIdx   = MONTHS_FULL.indexOf(ef);
-        if (startIdx >= endIdx) {
-            setError('End month must be after the start month.');
-            return;
-        }
-        setError('');
-        onChange(buildSessionString(sf, ef, yr));
+    const commit = (nextPeriod: AcademicSessionPeriod | '', nextYear: string) => {
+        const canonical = buildAcademicSession(nextPeriod, nextYear);
+        if (canonical) onChange(canonical);
     };
-
-    const yearOptions = generateYearOptions();
-    const sessionPreview = buildSessionString(startFull, endFull, year);
-    const isValid = MONTHS_FULL.indexOf(startFull) < MONTHS_FULL.indexOf(endFull);
+    const yearOptions = getAcademicYearOptions();
+    const sessionPreview = buildAcademicSession(period, year);
+    const isLegacyValue = Boolean(value) && !parsed.period;
 
     const selectClass = "w-full pl-3 pr-4 py-2.5 bg-white border border-slate-200 rounded-xl text-slate-900 focus:ring-4 focus:ring-indigo-500/10 focus:border-indigo-500 transition-all font-semibold text-sm shadow-sm hover:border-slate-300 h-auto";
 
     return (
         <div className="space-y-2">
-            <div className="grid grid-cols-[1fr_auto_1fr_1fr] items-center gap-2">
-                {/* Start Month */}
-                <Select value={startFull} onValueChange={(v) => { setStartFull(v); commit(v, endFull, year); }}>
+            <div className="grid grid-cols-[minmax(0,1.8fr)_minmax(0,1fr)] items-center gap-2">
+                <Select value={period} onValueChange={(v) => {
+                    const next = v as AcademicSessionPeriod;
+                    setPeriod(next);
+                    commit(next, year);
+                }}>
                     <SelectTrigger className={selectClass}>
-                        <SelectValue placeholder="Start Month" />
+                        <SelectValue placeholder="Academic Session" />
                     </SelectTrigger>
                     <SelectContent>
-                        {MONTHS_FULL.map(m => (
-                            <SelectItem key={m} value={m} className="font-medium text-slate-700 focus:bg-indigo-50 focus:text-indigo-700 cursor-pointer">{m}</SelectItem>
-                        ))}
+                        <SelectItem value={ACADEMIC_SESSION_PERIODS[0]} className="font-medium text-slate-700">January – June (Jan-Jun)</SelectItem>
+                        <SelectItem value={ACADEMIC_SESSION_PERIODS[1]} className="font-medium text-slate-700">July – December (Jul-Dec)</SelectItem>
                     </SelectContent>
                 </Select>
-
-                <span className="text-slate-400 font-bold text-center select-none">—</span>
-
-                {/* End Month */}
-                <Select value={endFull} onValueChange={(v) => { setEndFull(v); commit(startFull, v, year); }}>
-                    <SelectTrigger className={selectClass}>
-                        <SelectValue placeholder="End Month" />
-                    </SelectTrigger>
-                    <SelectContent>
-                        {MONTHS_FULL.map(m => (
-                            <SelectItem key={m} value={m} className="font-medium text-slate-700 focus:bg-indigo-50 focus:text-indigo-700 cursor-pointer">{m}</SelectItem>
-                        ))}
-                    </SelectContent>
-                </Select>
-
-                {/* Year */}
-                <Select value={year} onValueChange={(v) => { setYear(v); commit(startFull, endFull, v); }}>
+                <Select value={year} onValueChange={(v) => { setYear(v); commit(period, v); }}>
                     <SelectTrigger className={selectClass}>
                         <SelectValue placeholder="Year" />
                     </SelectTrigger>
@@ -220,15 +158,14 @@ const AcademicSessionInput = ({
                 </Select>
             </div>
 
-            {/* Validation error */}
-            {error && (
-                <p className="text-xs font-semibold text-rose-500 flex items-center gap-1">
-                    <span>⚠</span> {error}
+            {isLegacyValue && (
+                <p className="text-xs font-semibold text-amber-700">
+                    Stored value “{value}” is a legacy session. Confirm the intended period and select Jan-Jun or Jul-Dec before saving.
                 </p>
             )}
 
             {/* Preview */}
-            {sessionPreview && isValid && (
+            {sessionPreview && (
                 <p className="text-xs font-bold text-indigo-600 bg-indigo-50 rounded-lg px-3 py-1.5 inline-block">
                     Selected Session: <span className="font-extrabold">{sessionPreview}</span>
                 </p>
@@ -560,8 +497,8 @@ const RenderInputInner = ({
 
     const meta = tableData.field_meta?.[field] || { type: 'text', required: false, is_auto: false, choices: [] };
 
-    // ── AcademicSession: dynamic 3-part selector ─────────────────────────────
-    if (meta.type === 'academicsession') {
+    // ── AcademicSession: canonical period and year selector ─────────────────────────────
+    if (meta.type === 'academicsession' || field.toLowerCase() === 'session') {
         return <AcademicSessionInput value={value ?? ''} onChange={onChange} />;
     }
 
@@ -846,7 +783,7 @@ export default function AdminDashboard() {
     const [selectedGrantForQr, setSelectedGrantForQr] = useState<AccessGrantItem | null>(null);
 
     // Advanced Link Gen & Policy Settings
-    const [genSession, setGenSession] = useState('Jun-Dec 2026');
+    const [genSession, setGenSession] = useState(getDefaultAcademicSession());
     const [genBranch, setGenBranch] = useState('');
     const [genYear, setGenYear] = useState('');
     const [genSem, setGenSem] = useState('');
@@ -1050,8 +987,8 @@ export default function AdminDashboard() {
             showToast("Please select all class fields first", "error");
             return;
         }
-        if (!/^[A-Z][a-z]{2}-[A-Z][a-z]{2} \d{4}$/.test(genSession)) {
-            showToast("Invalid feedback session. End month must be after start month.", "error");
+        if (!/^(Jan-Jun|Jul-Dec) \d{4}$/.test(genSession)) {
+            showToast("Choose Jan-Jun or Jul-Dec and a year for the feedback session.", "error");
             return;
         }
 
@@ -1080,7 +1017,7 @@ export default function AdminDashboard() {
 
                 navigator.clipboard.writeText(link);
                 setAdvancedLinkUrl(link);
-                showToast("Secure feedback link generated & copied! QR code generated below.", "success");
+                showToast(`Link generated for ${data.eligible_teacher_count} teachers and ${data.eligible_subject_count} subjects; copied to clipboard.`, "success");
                 fetchAccessGrants();
             } else {
                 showToast(data.error || "Failed to generate access link", "error");
@@ -2271,7 +2208,7 @@ export default function AdminDashboard() {
                                                             tableData.fields.forEach(f => {
                                                                 const meta = tableData.field_meta?.[f];
                                                                 if (meta?.type === 'academicsession' || f.toLowerCase() === 'session') {
-                                                                    initialData[f] = `Jun-Dec ${new Date().getFullYear()}`;
+                                                                    initialData[f] = getDefaultAcademicSession();
                                                                 }
                                                             });
                                                         }

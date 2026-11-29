@@ -19,6 +19,7 @@ from django.db.models import Avg, F, Count, Q
 from functools import wraps
 from feedback_app.auth import generate_jwt, jwt_required, jwt_admin_required, jwt_hod_or_admin_required
 from feedback_app.date_filters import validate_date_range, apply_feedback_date_filter, get_allowed_ranges
+from feedback_app.academic_sessions import normalize_academic_session
 
 ACCESS_GRANT_SALT = "student_feedback_access_grant_v1"
 
@@ -1496,6 +1497,24 @@ def admin_teacher_report(request):
         ).order_by('-response_count')
 
         report_data = []
+        # Keep assignments in the same role scope as feedback so HODs only see
+        # subjects allocated in their authorized branches. Subject codes are
+        # the canonical course identity across sections/allocations.
+        teacher_ids = [group['teacher_id'] for group in teacher_groups]
+        allocation_qs = apply_role_filters(
+            request.user,
+            Academic_Allocation.objects.select_related('SubjectCode', 'TeacherID'),
+            Academic_Allocation,
+        ).filter(TeacherID__TeacherID__in=teacher_ids)
+        assigned_subjects = {}
+        for allocation in allocation_qs:
+            teacher_subjects = assigned_subjects.setdefault(allocation.TeacherID_id, {})
+            subject = allocation.SubjectCode
+            teacher_subjects[subject.SubjectCode] = {
+                'subject_code': subject.SubjectCode,
+                'subject_name': subject.SubjectName,
+            }
+
         q_fields = ['Q1_Rating', 'Q2_Rating', 'Q3_Rating', 'Q4_Rating', 'Q5_Rating',
                     'Q6_Rating', 'Q7_Rating', 'Q8_Rating', 'Q9_Rating', 'Q10_Rating']
 
@@ -1539,18 +1558,34 @@ def admin_teacher_report(request):
             # Fetch raw feedback rows for this teacher
             teacher_feedbacks = feedback_qs.filter(
                 AllocationID__TeacherID__TeacherID=tid
-            ).values_list(*q_fields)
+            ).values_list(
+                'AllocationID__SubjectCode__SubjectCode',
+                'AllocationID__SubjectCode__SubjectName',
+                *q_fields
+            )
 
             # Collect per-question raw scores
             per_question_scores = {f'q{i+1}': [] for i in range(10)}
             raw_scores = []
+            subject_groups = {}
 
             for row in teacher_feedbacks:
-                for i, val in enumerate(row):
+                subject_code, subject_name = row[0], row[1]
+                subject_group = subject_groups.setdefault(subject_code, {
+                    'subject_code': subject_code,
+                    'subject_name': subject_name,
+                    'per_question_scores': {f'q{i+1}': [] for i in range(10)},
+                    'raw_scores': [],
+                    'response_count': 0,
+                })
+                subject_group['response_count'] += 1
+                for i, val in enumerate(row[2:]):
                     if val is not None:
                         fval = float(val)
                         per_question_scores[f'q{i+1}'].append(fval)
                         raw_scores.append(fval)
+                        subject_group['per_question_scores'][f'q{i+1}'].append(fval)
+                        subject_group['raw_scores'].append(fval)
 
             if not raw_scores:
                 continue
@@ -1578,6 +1613,45 @@ def admin_teacher_report(request):
             category_explanation = _get_category_explanation(
                 overall_avg, rcount, std, category
             )
+
+            # Add zero-response allocated subjects too, so the report can
+            # clearly distinguish missing feedback from an unassigned subject.
+            for subject_code, subject in assigned_subjects.get(tid, {}).items():
+                subject_groups.setdefault(subject_code, {
+                    **subject,
+                    'per_question_scores': {f'q{i+1}': [] for i in range(10)},
+                    'raw_scores': [],
+                    'response_count': 0,
+                })
+
+            subject_performance = []
+            for subject in subject_groups.values():
+                subject_raw_scores = subject['raw_scores']
+                subject_count = subject['response_count']
+                subject_avg = _trimmed_mean(subject_raw_scores) if subject_raw_scores else 0.0
+                subject_avg = max(0.0, min(5.0, subject_avg))
+                subject_std = round(_std_dev(subject_raw_scores), 2)
+                subject_category = _get_category(subject_avg, subject_count, subject_std)
+                subject_question_stats = {
+                    qkey: round(_trimmed_mean(scores), 2) if scores else 0.0
+                    for qkey, scores in subject['per_question_scores'].items()
+                }
+                subject_performance.append({
+                    'subject_code': subject['subject_code'],
+                    'subject_name': subject['subject_name'],
+                    'average_rating': round(subject_avg, 2),
+                    'response_count': subject_count,
+                    'std_deviation': subject_std if subject_count else None,
+                    'rating_consistency': ('High' if subject_std <= 1.0 else 'Low') if subject_count else 'Unavailable',
+                    'consistency_threshold': 1.0,
+                    'minimum_responses': MIN_RESPONSES,
+                    'category': subject_category,
+                    'category_explanation': _get_category_explanation(
+                        subject_avg, subject_count, subject_std, subject_category
+                    ),
+                    'question_stats': subject_question_stats if subject_count else {},
+                })
+            subject_performance.sort(key=lambda item: (item['subject_name'].lower(), item['subject_code']))
             
             if category == "Excellent":
                 summary['excellent'] += 1
@@ -1601,7 +1675,8 @@ def admin_teacher_report(request):
                 'consistency_threshold': 1.0,
                 'minimum_responses': MIN_RESPONSES,
                 'category_explanation': category_explanation,
-                'question_stats': question_stats
+                'question_stats': question_stats,
+                'subject_performance': subject_performance,
             })
             
         # Sort report_data by average_rating descending
@@ -1639,7 +1714,10 @@ def admin_generate_access_grant(request):
     """Generate a persistent, secure AccessGrant and return an opaque signed link token"""
     try:
         payload = json.loads(request.body)
-        session = str(payload.get('session', '')).strip()
+        try:
+            session = normalize_academic_session(payload.get('session', ''))
+        except ValueError as exc:
+            return JsonResponse({"status": "error", "error": str(exc)}, status=400)
         branch = str(payload.get('branch', '')).strip()
         year = payload.get('year')
         semester = payload.get('semester')
@@ -1656,6 +1734,25 @@ def admin_generate_access_grant(request):
             allowed_branches = get_user_branches(request.user)
             if branch not in allowed_branches:
                 return JsonResponse({"status": "error", "error": f"Access denied for branch '{branch}'."}, status=403)
+
+        eligible_allocations = apply_role_filters(
+            request.user,
+            Academic_Allocation.objects.filter(
+                AcademicSession=session,
+                TargetBranch__iexact=branch,
+                Target_Year=int(year),
+                Target_Semester=int(semester),
+                Target_Section=int(section),
+            ),
+            Academic_Allocation,
+        )
+        eligible_teacher_count = eligible_allocations.values('TeacherID_id').distinct().count()
+        eligible_subject_count = eligible_allocations.values('SubjectCode_id').distinct().count()
+        if not eligible_teacher_count:
+            return JsonResponse({
+                "status": "error",
+                "error": f"No teacher allocations match {session} for this branch, year, semester, and section. Review the saved allocations before generating a link."
+            }, status=400)
 
         grant = AccessGrant.objects.create(
             session=session,
@@ -1677,6 +1774,8 @@ def admin_generate_access_grant(request):
             "created_at": format_iso_ist(grant.created_at),
             "expires_at": format_iso_ist(grant.expires_at),
             "max_responses": grant.max_responses,
+            "eligible_teacher_count": eligible_teacher_count,
+            "eligible_subject_count": eligible_subject_count,
             "session": grant.session,
             "branch": grant.branch,
             "year": grant.year,

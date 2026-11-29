@@ -3,6 +3,8 @@ import secrets
 from django.db import models
 from django.utils import timezone
 from django.core.validators import MinValueValidator
+from django.core.exceptions import ValidationError
+from feedback_app.academic_sessions import normalize_academic_session
 
 
 class AccessGrant(models.Model):
@@ -19,7 +21,7 @@ class AccessGrant(models.Model):
     )
     session = models.CharField(
         max_length=50,
-        help_text="Academic session, e.g. Jun-Dec 2026"
+        help_text="Academic session in canonical form, e.g. Jan-Jun 2026 or Jul-Dec 2026"
     )
     branch = models.CharField(
         max_length=50,
@@ -60,7 +62,25 @@ class AccessGrant(models.Model):
         db_table = "access_grants"
         ordering = ["-created_at"]
 
+    def clean(self):
+        super().clean()
+        try:
+            self.session = normalize_academic_session(self.session)
+        except ValueError as exc:
+            raise ValidationError({"session": str(exc)}) from exc
+
     def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        should_validate = self._state.adding or update_fields is None or "session" in update_fields
+        if should_validate:
+            current_session = None
+            if not self._state.adding and self.pk:
+                current_session = type(self).objects.filter(pk=self.pk).values_list("session", flat=True).first()
+            if self._state.adding or current_session != self.session:
+                try:
+                    self.session = normalize_academic_session(self.session)
+                except ValueError as exc:
+                    raise ValidationError({"session": str(exc)}) from exc
         if not self.grant_token:
             self.grant_token = secrets.token_urlsafe(24)
         if not self.expires_at:
