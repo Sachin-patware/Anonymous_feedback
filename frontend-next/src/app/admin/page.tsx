@@ -102,6 +102,7 @@ const formatDateTime = (dateStr: string | null | undefined) => {
 };
 
 const MASKED_PASSWORD_VALUE = '********';
+const SESSION_FILTER_TABLES = new Set(['academic_allocation', 'feedback_response']);
 
 // ─── AcademicSessionInput ─────────────────────────────────────────────────────
 const AcademicSessionInput = ({
@@ -714,17 +715,19 @@ export default function AdminDashboard() {
 
     // Pagination & Sorting State
     const [currentPage, setCurrentPage] = useState(1);
-    const [pageSize, setPageSize] = useState(50);
+    const [pageSize, setPageSize] = useState(20);
     const [sortBy, setSortBy] = useState<string>('');
     const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
     const [searchQuery, setSearchQuery] = useState('');
     const [searchColumn, setSearchColumn] = useState('all');
-    const [isPaginated, setIsPaginated] = useState(true);
+    const [tableAcademicSession, setTableAcademicSession] = useState(getDefaultAcademicSession());
     const [userRole, setUserRole] = useState<string>('admin');
     const [userBranches, setUserBranches] = useState<string[]>([]);
     
     // Date Filtering for Tables
-    const [tableDateRange, setTableDateRange] = useState('last_6_months');
+    // Date range is optional for feedback responses; submission logs default to
+    // the most recent six months because their primary filter is event time.
+    const [tableDateRange, setTableDateRange] = useState('');
     const [tableAllowedRanges, setTableAllowedRanges] = useState<string[]>(['last_6_months']);
     const [tableCustomStart, setTableCustomStart] = useState('');
     const [tableCustomEnd, setTableCustomEnd] = useState('');
@@ -779,7 +782,14 @@ export default function AdminDashboard() {
     const [accessGrants, setAccessGrants] = useState<AccessGrantItem[]>([]);
     const [isLoadingGrants, setIsLoadingGrants] = useState(false);
     const [grantsSearchQuery, setGrantsSearchQuery] = useState('');
+    const [debouncedGrantsSearch, setDebouncedGrantsSearch] = useState('');
     const [grantStatusFilter, setGrantStatusFilter] = useState<'all' | 'active' | 'expired'>('all');
+    const [grantAcademicSession, setGrantAcademicSession] = useState(getDefaultAcademicSession());
+    const [grantPage, setGrantPage] = useState(1);
+    const [grantPageSize, setGrantPageSize] = useState(20);
+    const [grantTotal, setGrantTotal] = useState(0);
+    const [grantTotalPages, setGrantTotalPages] = useState(0);
+    const [grantStatusCounts, setGrantStatusCounts] = useState({ all: 0, active: 0, expired: 0 });
     const [selectedGrantForQr, setSelectedGrantForQr] = useState<AccessGrantItem | null>(null);
 
     // Advanced Link Gen & Policy Settings
@@ -837,17 +847,50 @@ export default function AdminDashboard() {
     const fetchAccessGrants = useCallback(async () => {
         setIsLoadingGrants(true);
         try {
-            const res = await apiFetch('/dashboard-admin/access-grants/');
+            const params = new URLSearchParams({
+                page: String(grantPage),
+                page_size: String(grantPageSize),
+                status: grantStatusFilter,
+            });
+            if (grantAcademicSession) params.set('session', grantAcademicSession);
+            if (debouncedGrantsSearch) params.set('q', debouncedGrantsSearch);
+            const res = await apiFetch(`/dashboard-admin/access-grants/?${params.toString()}`);
             const data = await res.json();
             if (data.status === 'ok') {
                 setAccessGrants(data.grants || []);
+                setGrantPage(data.page || 1);
+                setGrantTotal(data.total || 0);
+                setGrantTotalPages(data.total_pages || 0);
+                setGrantStatusCounts(data.status_counts || { all: 0, active: 0, expired: 0 });
             }
         } catch (error) {
             console.error("Failed to fetch access grants:", error);
         } finally {
             setIsLoadingGrants(false);
         }
+    }, [debouncedGrantsSearch, grantAcademicSession, grantPage, grantPageSize, grantStatusFilter]);
+
+    const fetchAcademicSessions = useCallback(async () => {
+        try {
+            const response = await apiFetch('/dashboard-admin/academic-sessions/');
+            const result = await response.json();
+            if (result.status === 'ok' && result.default_session) {
+                setTableAcademicSession(result.default_session);
+                setGrantAcademicSession(result.default_session);
+                setGenSession(result.default_session);
+            }
+        } catch (error) {
+            console.error('Failed to load available academic sessions:', error);
+        }
     }, []);
+
+    useEffect(() => {
+        const timer = setTimeout(() => {
+            setDebouncedGrantsSearch(grantsSearchQuery.trim());
+            setGrantPage(1);
+        }, 350);
+        return () => clearTimeout(timer);
+    }, [grantsSearchQuery]);
 
     useEffect(() => {
         if (typeof window !== 'undefined') {
@@ -876,18 +919,18 @@ export default function AdminDashboard() {
                 } else {
                     fetchDateRanges();
                     fetchTables();
-                    fetchAccessGrants();
+                    fetchAcademicSessions();
                 }
             }
         }
-    }, [router, fetchAccessGrants]);
+    }, [router, fetchAcademicSessions]);
 
     useEffect(() => {
         if (activeTab === 'access') {
             fetchAccessGrants();
             const interval = setInterval(() => {
                 fetchAccessGrants();
-            }, 10000);
+            }, 30000);
             return () => clearInterval(interval);
         }
     }, [activeTab, fetchAccessGrants]);
@@ -934,6 +977,7 @@ export default function AdminDashboard() {
                 showToast("Password changed successfully!", "success");
                 fetchDateRanges();
                 fetchTables();
+                fetchAcademicSessions();
                 fetchAccessGrants();
             } else {
                 showToast(data.error || "Failed to change password", "error");
@@ -1017,6 +1061,8 @@ export default function AdminDashboard() {
 
                 navigator.clipboard.writeText(link);
                 setAdvancedLinkUrl(link);
+                setGrantAcademicSession(data.session);
+                setGrantPage(1);
                 showToast(`Link generated for ${data.eligible_teacher_count} teachers and ${data.eligible_subject_count} subjects; copied to clipboard.`, "success");
                 fetchAccessGrants();
             } else {
@@ -1036,7 +1082,7 @@ export default function AdminDashboard() {
             if (selectedTable) {
                 fetchTableData(1); // Reset to page 1 on search
             }
-        }, 500);
+        }, 350);
         return () => clearTimeout(timer);
     }, [searchQuery, tableFilters]);
 
@@ -1054,7 +1100,7 @@ export default function AdminDashboard() {
         if (selectedTable) {
             fetchTableData(currentPage);
         }
-    }, [currentPage, pageSize, sortBy, sortOrder, isPaginated, tableDateRange, tableCustomStart, tableCustomEnd]);
+    }, [currentPage, pageSize, sortBy, sortOrder, tableDateRange, tableCustomStart, tableCustomEnd, tableAcademicSession]);
 
     const fetchTables = async () => {
         try {
@@ -1075,11 +1121,7 @@ export default function AdminDashboard() {
         try {
             let url = `${API_BASE_URL}/dashboard-admin/table/${selectedTable}/?`;
 
-            if (isPaginated) {
-                url += `page=${page}&page_size=${pageSize}`;
-            } else {
-                url += `nopaginate=true`;
-            }
+            url += `page=${page}&page_size=${pageSize}`;
 
             if (sortBy) {
                 url += `&sort_by=${sortBy}&order=${sortOrder}`;
@@ -1093,11 +1135,18 @@ export default function AdminDashboard() {
             if (Object.keys(currentFilters).length > 0) {
                 url += `&filters=${encodeURIComponent(JSON.stringify(currentFilters))}`;
             }
+
+            const tableKey = selectedTable.toLowerCase();
+            if ((tableKey === 'academic_allocation' || tableKey === 'feedback_response') && tableAcademicSession) {
+                url += `&session=${encodeURIComponent(tableAcademicSession)}`;
+            }
             
-            // Only add date filter for relevant tables
-            if (selectedTable.toLowerCase() === 'feedback_response' || selectedTable.toLowerCase() === 'feedback_submissionlog') {
-                url += `&range=${tableDateRange}`;
-                if (tableDateRange === 'custom' && tableCustomStart && tableCustomEnd) {
+            // Submission log period filters event timestamps. Response date
+            // filtering is optional and independent of its academic session.
+            if (tableKey === 'feedback_submissionlog') {
+                const effectiveRange = tableDateRange || 'last_6_months';
+                url += `&range=${effectiveRange}`;
+                if (effectiveRange === 'custom' && tableCustomStart && tableCustomEnd) {
                     url += `&start_date=${tableCustomStart}&end_date=${tableCustomEnd}`;
                 }
             }
@@ -1408,10 +1457,10 @@ export default function AdminDashboard() {
                                     <div className="flex items-center gap-2 flex-wrap">
                                         <h2 className="font-bold text-slate-800 text-base">Feedback Access Grants</h2>
                                         <span className="px-2 py-0.5 bg-emerald-50 text-emerald-700 text-xs font-black rounded-full border border-emerald-200">
-                                            {accessGrants.filter(g => g.is_active && !g.is_expired).length} Live
+                                            {grantStatusCounts.active} Live
                                         </span>
                                         <span className="px-2 py-0.5 bg-amber-50 text-amber-700 text-xs font-black rounded-full border border-amber-200">
-                                            {accessGrants.filter(g => g.is_expired || !g.is_active).length} Expired
+                                            {grantStatusCounts.expired} Expired
                                         </span>
                                     </div>
                                     <p className="text-xs text-slate-500">Manage student access links, monitor submissions &amp; view history</p>
@@ -1447,19 +1496,38 @@ export default function AdminDashboard() {
                                     </button>
                                 )}
                             </div>
+                            <div className="flex items-end gap-1.5 w-full sm:w-[300px]">
+                                <div className="min-w-0 flex-1">
+                                    <AcademicSessionInput
+                                        value={grantAcademicSession}
+                                        onChange={(session) => { setGrantAcademicSession(session); setGrantPage(1); }}
+                                    />
+                                </div>
+                                {grantAcademicSession && (
+                                    <button
+                                        type="button"
+                                        onClick={() => { setGrantAcademicSession(''); setGrantPage(1); }}
+                                        className="mb-0.5 shrink-0 rounded-lg border border-slate-200 bg-white px-2 py-2 text-[11px] font-semibold text-slate-500 hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-600 transition-colors"
+                                        title="Clear academic session filter"
+                                        aria-label="Clear academic session filter"
+                                    >
+                                        Clear
+                                    </button>
+                                )}
+                            </div>
                             
                             {/* Filter Chips */}
                             <div className="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200 shrink-0">
                                 {(
                                     [
-                                        { id: 'all', label: 'All', count: accessGrants.length },
-                                        { id: 'active', label: 'Active', count: accessGrants.filter(g => g.is_active && !g.is_expired).length },
-                                        { id: 'expired', label: 'Expired', count: accessGrants.filter(g => g.is_expired || !g.is_active).length }
+                                        { id: 'all', label: 'All', count: grantStatusCounts.all },
+                                        { id: 'active', label: 'Active', count: grantStatusCounts.active },
+                                        { id: 'expired', label: 'Expired', count: grantStatusCounts.expired }
                                     ] as const
                                 ).map(tab => (
                                     <button
                                         key={tab.id}
-                                        onClick={() => setGrantStatusFilter(tab.id)}
+                                        onClick={() => { setGrantStatusFilter(tab.id); setGrantPage(1); }}
                                         className={cn(
                                             "px-2.5 py-1 text-[11px] font-extrabold rounded-lg transition-all flex items-center gap-1",
                                             grantStatusFilter === tab.id
@@ -1487,23 +1555,7 @@ export default function AdminDashboard() {
                                     <p className="text-xs font-medium">Loading feedback grants...</p>
                                 </div>
                             ) : (() => {
-                                const tabFiltered = accessGrants.filter(g => {
-                                    if (grantStatusFilter === 'active') return g.is_active && !g.is_expired;
-                                    if (grantStatusFilter === 'expired') return g.is_expired || !g.is_active;
-                                    return true;
-                                });
-
-                                const filtered = tabFiltered.filter(g => {
-                                    if (!grantsSearchQuery) return true;
-                                    const q = grantsSearchQuery.toLowerCase();
-                                    return (
-                                        g.branch.toLowerCase().includes(q) ||
-                                        g.session.toLowerCase().includes(q) ||
-                                        `sec ${g.section}`.includes(q) ||
-                                        `sem ${g.semester}`.includes(q) ||
-                                        `year ${g.year}`.includes(q)
-                                    );
-                                });
+                                const filtered = accessGrants;
 
                                 if (filtered.length === 0) {
                                     return (
@@ -1657,6 +1709,26 @@ export default function AdminDashboard() {
                                 });
                             })()}
                         </div>
+                        {grantTotalPages > 0 && (
+                            <div className="flex items-center justify-between gap-3 border-t border-slate-100 bg-slate-50 px-4 py-3">
+                                <span className="text-xs font-medium text-slate-500">
+                                    Showing {(grantPage - 1) * grantPageSize + 1}–{Math.min(grantPage * grantPageSize, grantTotal)} of {grantTotal}
+                                </span>
+                                <div className="flex items-center gap-2">
+                                    <select
+                                        value={grantPageSize}
+                                        onChange={(event) => { setGrantPageSize(Number(event.target.value)); setGrantPage(1); }}
+                                        className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-600"
+                                        aria-label="Grant records per page"
+                                    >
+                                        {[20, 50, 100].map((size) => <option key={size} value={size}>{size} per page</option>)}
+                                    </select>
+                                    <span className="text-xs font-semibold text-slate-500">Page {grantPage} of {grantTotalPages}</span>
+                                    <button onClick={() => setGrantPage((page) => Math.max(1, page - 1))} disabled={grantPage <= 1} className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs disabled:opacity-40">Previous</button>
+                                    <button onClick={() => setGrantPage((page) => Math.min(grantTotalPages, page + 1))} disabled={grantPage >= grantTotalPages} className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs disabled:opacity-40">Next</button>
+                                </div>
+                            </div>
+                        )}
                     </div>
 
                     {/* ── Right Column: Link & QR Code Builder (5 cols on lg) ── */}
@@ -2192,7 +2264,11 @@ export default function AdminDashboard() {
                                         <div>
                                             <h2 className="text-lg font-black text-slate-900">{tableData?.model_name || 'Loading...'}</h2>
                                             <div className="flex items-center gap-2 text-sm text-slate-500">
-                                                <span className="font-medium">{tableData?.total || 0} records</span>
+                                                <span className="font-medium">
+                                                    {tableData
+                                                        ? `Showing ${tableData.total ? (tableData.page - 1) * tableData.page_size + 1 : 0}–${Math.min(tableData.page * tableData.page_size, tableData.total)} of ${tableData.total} records`
+                                                        : 'Loading records'}
+                                                </span>
                                                 {loading && <Loader2 className="h-3 w-3 animate-spin ml-2 text-indigo-500" />}
                                             </div>
                                         </div>
@@ -2223,16 +2299,19 @@ export default function AdminDashboard() {
                                             </div>
                                         )}
                                         
-                                        {(selectedTable.toLowerCase() === 'feedback_response' || selectedTable.toLowerCase() === 'feedback_submissionlog') && (
+                                        {selectedTable.toLowerCase() === 'feedback_submissionlog' && (
                                             <div className="flex items-center gap-2">
                                                 <div className="text-xs font-bold text-slate-500 uppercase tracking-wider hidden xl:block">
                                                     Period:
                                                 </div>
                                                 <DateRangeSelector 
-                                                    value={tableDateRange}
+                                                    value={tableDateRange || 'last_6_months'}
+                                                    startDate={tableCustomStart}
+                                                    endDate={tableCustomEnd}
                                                     variant="compact"
                                                     onChange={(rangeKey, start, end) => {
                                                         setTableDateRange(rangeKey);
+                                                        setCurrentPage(1);
                                                         if (start) setTableCustomStart(start);
                                                         if (end) setTableCustomEnd(end);
                                                     }}
@@ -2240,28 +2319,41 @@ export default function AdminDashboard() {
                                                 />
                                             </div>
                                         )}
+                                        {SESSION_FILTER_TABLES.has(selectedTable.toLowerCase()) && (
+                                            <div className="flex flex-col gap-1.5 min-w-[270px]">
+                                                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                                                    Academic Session
+                                                </span>
+                                                <AcademicSessionInput
+                                                    value={tableAcademicSession}
+                                                    onChange={(session) => {
+                                                        setTableAcademicSession(session);
+                                                        setCurrentPage(1);
+                                                    }}
+                                                />
+                                            </div>
+                                        )}
+                                        {(selectedTable.toLowerCase() === 'feedback_response' || selectedTable.toLowerCase() === 'feedback_submissionlog') && (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setSearchQuery('');
+                                                    setSearchColumn('all');
+                                                    setTableFilters({});
+                                                    if (selectedTable.toLowerCase() === 'feedback_response') {
+                                                        setTableAcademicSession('');
+                                                    }
+                                                    setTableDateRange('');
+                                                    setTableCustomStart('');
+                                                    setTableCustomEnd('');
+                                                    setCurrentPage(1);
+                                                }}
+                                                className="px-3 py-2 text-xs font-semibold text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 hover:text-indigo-600 transition-colors"
+                                            >
+                                                Clear filters
+                                            </button>
+                                        )}
                                         <div className="h-8 w-[1px] bg-slate-300 mx-1 hidden md:block"></div>
-
-                                        <div className="flex bg-white border border-slate-300 rounded-lg p-1 shadow-sm">
-                                            <button
-                                                onClick={() => setIsPaginated(true)}
-                                                className={cn(
-                                                    "px-3 py-1.5 rounded text-xs font-semibold transition-all",
-                                                    isPaginated ? "bg-slate-900 text-white shadow-sm" : "text-slate-500 hover:text-slate-900"
-                                                )}
-                                            >
-                                                Paged
-                                            </button>
-                                            <button
-                                                onClick={() => setIsPaginated(false)}
-                                                className={cn(
-                                                    "px-3 py-1.5 rounded text-xs font-semibold transition-all",
-                                                    !isPaginated ? "bg-slate-900 text-white shadow-sm" : "text-slate-500 hover:text-slate-900"
-                                                )}
-                                            >
-                                                All
-                                            </button>
-                                        </div>
                                     </div>
                                 </div>
                                 
@@ -2365,7 +2457,7 @@ export default function AdminDashboard() {
                                                         <tr key={idx} className="hover:bg-blue-50/40 transition-colors duration-100 group">
                                                             <td className="px-5 py-3.5 text-center">
                                                                 <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-slate-100 text-[10px] font-black text-slate-400">
-                                                                    {(isPaginated ? (currentPage - 1) * pageSize : 0) + idx + 1}
+                                            {(currentPage - 1) * pageSize + idx + 1}
                                                                 </span>
                                                             </td>
                                                             {visibleFields.map((field) => {
@@ -2515,7 +2607,7 @@ export default function AdminDashboard() {
                                 </div>
 
                                 {/* Footer: Pagination */}
-                                {isPaginated && tableData && tableData.data.length > 0 && (
+                                {tableData && tableData.data.length > 0 && (
                                     <div className="p-4 border-t border-slate-200 bg-gradient-to-r from-slate-50 to-white flex flex-col sm:flex-row justify-between items-center gap-4">
                                         <div className="flex items-center gap-4">
                                             <span className="text-sm text-slate-500 font-medium">Rows per page:</span>
@@ -2527,7 +2619,7 @@ export default function AdminDashboard() {
                                                 }}
                                                 className="bg-white border border-slate-300 text-sm rounded-lg focus:ring-indigo-500 focus:border-indigo-500 block p-2 font-medium"
                                             >
-                                                {[10, 25, 50, 100].map(size => (
+                                                {[20, 50, 100].map(size => (
                                                     <option key={size} value={size}>{size}</option>
                                                 ))}
                                             </select>

@@ -18,6 +18,15 @@ import { motion, AnimatePresence } from 'framer-motion';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import DateRangeSelector from './DateRangeSelector';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/Select';
+import {
+    ACADEMIC_SESSION_PERIODS,
+    AcademicSessionPeriod,
+    buildAcademicSession,
+    getAcademicYearOptions,
+    getDefaultAcademicSession,
+    parseAcademicSession,
+} from '@/lib/academicSession';
 
 interface SubjectPerformanceStat {
     subject_code: string;
@@ -101,9 +110,11 @@ export default function PerformanceReport() {
     const [search, setSearch] = useState('');
     const [selectedTeacher, setSelectedTeacher] = useState<TeacherStat | null>(null);
     const [categoryFilter, setCategoryFilter] = useState<string | null>(null);
+    const [academicSession, setAcademicSession] = useState(getDefaultAcademicSession());
+    const [sessionOptionsLoaded, setSessionOptionsLoaded] = useState(false);
 
     // Date Range State
-    const [dateRange, setDateRange] = useState('last_6_months');
+    const [dateRange, setDateRange] = useState('');
     const [customStart, setCustomStart] = useState<string>('');
     const [customEnd, setCustomEnd] = useState<string>('');
     const [appliedStart, setAppliedStart] = useState<string | null>(null);
@@ -119,14 +130,30 @@ export default function PerformanceReport() {
     ]);
 
     useEffect(() => {
-        fetchReports(dateRange, customStart, customEnd);
-    }, [dateRange, customStart, customEnd]);
+        if (!sessionOptionsLoaded) return;
+        fetchReports(dateRange, customStart, customEnd, academicSession);
+    }, [dateRange, customStart, customEnd, academicSession, sessionOptionsLoaded]);
 
-    const fetchReports = async (range: string = 'last_6_months', start: string = '', end: string = '') => {
+    useEffect(() => {
+        apiFetch('/dashboard-admin/academic-sessions/')
+            .then((response) => response.json())
+            .then((result) => {
+                if (result.status === 'ok' && result.default_session) setAcademicSession(result.default_session);
+            })
+            .catch((error) => console.error('Failed to load available academic sessions:', error))
+            .finally(() => setSessionOptionsLoaded(true));
+    }, []);
+
+    const fetchReports = async (range: string = dateRange, start: string = customStart, end: string = customEnd, session = academicSession) => {
         setLoading(true);
         try {
-            let url = `/dashboard-admin/reports/teacher-performance/?range=${range}`;
-            if (range === 'custom' && start && end) {
+            let url = '/dashboard-admin/reports/teacher-performance/?';
+            if (session) {
+                url += `session=${encodeURIComponent(session)}`;
+            } else if (range) {
+                url += `range=${encodeURIComponent(range)}`;
+            }
+            if (!session && range === 'custom' && start && end) {
                 url += `&start_date=${start}&end_date=${end}`;
             }
             const res = await apiFetch(url);
@@ -148,6 +175,17 @@ export default function PerformanceReport() {
         } finally {
             setLoading(false);
         }
+    };
+
+    const getActiveFilterLabel = () => {
+        if (academicSession && academicSession !== 'all') return `Academic Session: ${academicSession}`;
+        if (academicSession === 'all' && !dateRange) return 'Academic Session: All Sessions';
+        if (dateRange === 'custom' && appliedStart && appliedEnd) {
+            return `Data Period: ${new Date(appliedStart).toLocaleDateString()} to ${new Date(appliedEnd).toLocaleDateString()}`;
+        }
+        if (dateRange === 'all_time') return 'Data Period: All Time';
+        if (dateRange) return `Data Period: ${dateRange.replaceAll('_', ' ')}`;
+        return 'Academic Session: All Sessions';
     };
 
     const filteredData = data.filter(t => {
@@ -191,12 +229,7 @@ export default function PerformanceReport() {
         doc.setTextColor(100);
         doc.text(`Generated on: ${new Date().toLocaleDateString()} ${new Date().toLocaleTimeString()}`, 14, 28);
         
-        let periodText = 'Period: All Time';
-        if (dateRange !== 'all_time' && appliedStart && appliedEnd) {
-            const sd = new Date(appliedStart).toLocaleDateString();
-            const ed = new Date(appliedEnd).toLocaleDateString();
-            periodText = `Period: ${sd} to ${ed}`;
-        }
+        const periodText = getActiveFilterLabel();
         doc.text(periodText, 14, 34);
 
         // Final Summary
@@ -297,9 +330,7 @@ export default function PerformanceReport() {
             'Insufficient Data': [147, 51, 234],
         };
         const categoryColor = categoryColors[teacher.category] ?? [225, 29, 72];
-        const periodText = dateRange !== 'all_time' && appliedStart && appliedEnd
-            ? `${new Date(appliedStart).toLocaleDateString()} to ${new Date(appliedEnd).toLocaleDateString()}`
-            : 'All Time';
+        const periodText = getActiveFilterLabel();
 
         // Report title and teacher profile header
         doc.setFillColor(67, 56, 202);
@@ -539,12 +570,7 @@ export default function PerformanceReport() {
     };
 
     const handleExportDOC = () => {
-        let periodText = 'All Time';
-        if (dateRange !== 'all_time' && appliedStart && appliedEnd) {
-            const sd = new Date(appliedStart).toLocaleDateString();
-            const ed = new Date(appliedEnd).toLocaleDateString();
-            periodText = `${sd} to ${ed}`;
-        }
+        const periodText = getActiveFilterLabel();
 
         const tableRows = filteredData.map(t => {
             const categoryColor = t.category === 'Excellent' ? '#059669' :
@@ -634,12 +660,7 @@ export default function PerformanceReport() {
     };
 
     const handleExportTeacherDOC = (teacher: TeacherStat) => {
-        let periodText = 'All Time';
-        if (dateRange !== 'all_time' && appliedStart && appliedEnd) {
-            const sd = new Date(appliedStart).toLocaleDateString();
-            const ed = new Date(appliedEnd).toLocaleDateString();
-            periodText = `${sd} to ${ed}`;
-        }
+        const periodText = getActiveFilterLabel();
 
         const parametersRows = Object.entries(teacher.question_stats).map(([key, value]) => {
             const rating = getRatingPresentation(value);
@@ -810,17 +831,84 @@ export default function PerformanceReport() {
                     <p className="text-sm text-slate-500 mt-1">Analytics and insights for faculty feedback</p>
                 </div>
                 
-                <DateRangeSelector 
-                    value={dateRange}
-                    onChange={(rangeKey, start, end) => {
-                        setDateRange(rangeKey);
-                        if (start) setCustomStart(start);
-                        if (end) setCustomEnd(end);
-                    }}
-                    allowedRanges={allowedRanges}
-                    startDate={appliedStart}
-                    endDate={appliedEnd}
-                />
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3 w-full md:w-auto">
+                    <div className="space-y-1 min-w-0">
+                        <span className="pl-1 text-[10px] font-black uppercase tracking-wider text-slate-400">Academic Session</span>
+                        <div className="grid grid-cols-[minmax(0,1.8fr)_minmax(0,1fr)] gap-2">
+                            <Select
+                                value={academicSession === 'all' || !academicSession ? 'all' : parseAcademicSession(academicSession).period}
+                                onValueChange={(period) => {
+                                    if (period === 'all') {
+                                        setAcademicSession('all');
+                                        setDateRange('');
+                                        setCustomStart('');
+                                        setCustomEnd('');
+                                        setAppliedStart(null);
+                                        setAppliedEnd(null);
+                                        return;
+                                    }
+                                    const parsed = parseAcademicSession(academicSession);
+                                    const fallbackYear = parseAcademicSession(getDefaultAcademicSession()).year;
+                                    const next = buildAcademicSession(period as AcademicSessionPeriod, parsed.year || fallbackYear);
+                                    if (next) {
+                                        setAcademicSession(next);
+                                        setDateRange('');
+                                        setCustomStart('');
+                                        setCustomEnd('');
+                                        setAppliedStart(null);
+                                        setAppliedEnd(null);
+                                    }
+                                }}
+                            >
+                                <SelectTrigger className="h-10 min-w-[190px] rounded-xl border-slate-200 text-xs font-semibold">
+                                    <SelectValue placeholder="Session" />
+                                </SelectTrigger>
+                                <SelectContent>
+                                    <SelectItem value="all">All Sessions</SelectItem>
+                                    <SelectItem value={ACADEMIC_SESSION_PERIODS[0]}>January – June (Jan-Jun)</SelectItem>
+                                    <SelectItem value={ACADEMIC_SESSION_PERIODS[1]}>July – December (Jul-Dec)</SelectItem>
+                                </SelectContent>
+                            </Select>
+                            <Select
+                                value={parseAcademicSession(academicSession).year || parseAcademicSession(getDefaultAcademicSession()).year}
+                                disabled={academicSession === 'all' || !academicSession}
+                                onValueChange={(year) => {
+                                    const parsed = parseAcademicSession(academicSession);
+                                    const next = buildAcademicSession(parsed.period, year);
+                                    if (next) {
+                                        setAcademicSession(next);
+                                        setDateRange('');
+                                        setCustomStart('');
+                                        setCustomEnd('');
+                                        setAppliedStart(null);
+                                        setAppliedEnd(null);
+                                    }
+                                }}
+                            >
+                                <SelectTrigger className="h-10 min-w-[92px] rounded-xl border-slate-200 text-xs font-semibold">
+                                    <SelectValue placeholder="Year" />
+                                </SelectTrigger>
+                                <SelectContent>
+                                    {getAcademicYearOptions().map((year) => <SelectItem key={year} value={year}>{year}</SelectItem>)}
+                                </SelectContent>
+                            </Select>
+                        </div>
+                    </div>
+                    <DateRangeSelector 
+                        value={dateRange}
+                        onChange={(rangeKey, start, end) => {
+                            setAcademicSession('');
+                            setDateRange(rangeKey);
+                            setCustomStart(start || '');
+                            setCustomEnd(end || '');
+                            setAppliedStart(null);
+                            setAppliedEnd(null);
+                        }}
+                        allowedRanges={allowedRanges}
+                        startDate={customStart}
+                        endDate={customEnd}
+                    />
+                </div>
             </div>
 
             {/* Summary Cards */}

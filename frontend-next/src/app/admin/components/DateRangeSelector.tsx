@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@/components/ui/Select';
 import { Calendar } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -32,6 +32,11 @@ export default function DateRangeSelector({
 }: DateRangeSelectorProps) {
     const [customStart, setCustomStart] = useState(startDate || '');
     const [customEnd, setCustomEnd] = useState(endDate || '');
+
+    useEffect(() => {
+        setCustomStart(startDate || '');
+        setCustomEnd(endDate || '');
+    }, [startDate, endDate]);
 
     const handleApplyCustom = () => {
         if (customStart && customEnd) {

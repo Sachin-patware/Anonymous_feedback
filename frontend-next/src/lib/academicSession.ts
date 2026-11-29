@@ -16,7 +16,7 @@ export function parseAcademicSession(value: string): { period: AcademicSessionPe
 
 export function getAcademicYearOptions(): string[] {
     const currentYear = new Date().getFullYear();
-    return Array.from({ length: 36 }, (_, index) => String(currentYear - 25 + index));
+    return Array.from({ length: 61 }, (_, index) => String(currentYear - 50 + index));
 }
 
 export function getDefaultAcademicSession(date = new Date()): string {
