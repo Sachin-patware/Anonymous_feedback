@@ -1,5 +1,5 @@
 "use client"
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
     PieChart, Pie, Cell, ResponsiveContainer, Legend, Tooltip,
     BarChart, Bar, XAxis, YAxis, CartesianGrid,
@@ -77,6 +77,17 @@ interface Summary {
     global_question_stats?: Record<string, { mean: number; std: number; threshold: number }>;
 }
 
+type AnalyticsFilterMode = 'session' | 'period';
+interface AnalyticsFilterValues {
+    academicSession: string;
+    dateRange: string;
+    customStart: string;
+    customEnd: string;
+}
+interface AppliedAnalyticsFilters extends AnalyticsFilterValues {
+    mode: AnalyticsFilterMode;
+}
+
 let TICK_IMG_B64 = "";
 let CROSS_IMG_B64 = "";
 
@@ -104,88 +115,113 @@ const COLORS: Record<string, string> = {
 };
 
 export default function PerformanceReport() {
+    const initialAcademicSession = getDefaultAcademicSession();
     const [data, setData] = useState<TeacherStat[]>([]);
     const [summary, setSummary] = useState<Summary | null>(null);
-    const [loading, setLoading] = useState(true);
+    const [isLoading, setIsLoading] = useState(true);
+    const [loadError, setLoadError] = useState('');
     const [search, setSearch] = useState('');
     const [selectedTeacher, setSelectedTeacher] = useState<TeacherStat | null>(null);
     const [categoryFilter, setCategoryFilter] = useState<string | null>(null);
-    const [academicSession, setAcademicSession] = useState(getDefaultAcademicSession());
-    const [sessionOptionsLoaded, setSessionOptionsLoaded] = useState(false);
-
-    // Date Range State
-    const [dateRange, setDateRange] = useState('');
-    const [customStart, setCustomStart] = useState<string>('');
-    const [customEnd, setCustomEnd] = useState<string>('');
+    const [activeFilterMode, setActiveFilterMode] = useState<AnalyticsFilterMode>('session');
+    const [draftFilterValues, setDraftFilterValues] = useState<AnalyticsFilterValues>({
+        academicSession: initialAcademicSession,
+        dateRange: '',
+        customStart: '',
+        customEnd: '',
+    });
+    const [appliedFilterValues, setAppliedFilterValues] = useState<AppliedAnalyticsFilters>({
+        mode: 'session',
+        academicSession: initialAcademicSession,
+        dateRange: '',
+        customStart: '',
+        customEnd: '',
+    });
     const [appliedStart, setAppliedStart] = useState<string | null>(null);
     const [appliedEnd, setAppliedEnd] = useState<string | null>(null);
+    const initialLoadStarted = useRef(false);
     const [allowedRanges, setAllowedRanges] = useState<string[]>([
         'last_6_months',
         'last_1_year',
         'last_2_years',
         'last_3_years',
-        'last_5_years',
-        'all_time',
-        'custom'
+        'last_5_years'
     ]);
 
-    useEffect(() => {
-        if (!sessionOptionsLoaded) return;
-        fetchReports(dateRange, customStart, customEnd, academicSession);
-    }, [dateRange, customStart, customEnd, academicSession, sessionOptionsLoaded]);
-
-    useEffect(() => {
-        apiFetch('/dashboard-admin/academic-sessions/')
-            .then((response) => response.json())
-            .then((result) => {
-                if (result.status === 'ok' && result.default_session) setAcademicSession(result.default_session);
-            })
-            .catch((error) => console.error('Failed to load available academic sessions:', error))
-            .finally(() => setSessionOptionsLoaded(true));
-    }, []);
-
-    const fetchReports = async (range: string = dateRange, start: string = customStart, end: string = customEnd, session = academicSession) => {
-        setLoading(true);
+    const fetchReports = async (filters: AppliedAnalyticsFilters) => {
+        setIsLoading(true);
+        setLoadError('');
         try {
             let url = '/dashboard-admin/reports/teacher-performance/?';
-            if (session) {
-                url += `session=${encodeURIComponent(session)}`;
-            } else if (range) {
-                url += `range=${encodeURIComponent(range)}`;
+            if (filters.mode === 'session') {
+                url += `session=${encodeURIComponent(filters.academicSession || 'all')}`;
+            } else {
+                url += `range=${encodeURIComponent(filters.dateRange || 'last_6_months')}`;
             }
-            if (!session && range === 'custom' && start && end) {
-                url += `&start_date=${start}&end_date=${end}`;
+            if (filters.mode === 'period' && filters.dateRange === 'custom' && filters.customStart && filters.customEnd) {
+                url += `&start_date=${filters.customStart}&end_date=${filters.customEnd}`;
             }
             const res = await apiFetch(url);
             const result = await res.json();
-            if (result.status === 'ok') {
-                setData(result.data);
-                setSummary(result.summary);
-                if (result.date_range) {
-                    setDateRange(result.date_range.range_key);
-                    setAppliedStart(result.date_range.start_date);
-                    setAppliedEnd(result.date_range.end_date);
-                }
-                if (result.allowed_ranges) {
-                    setAllowedRanges(result.allowed_ranges);
-                }
+            if (result.status !== 'ok') {
+                throw new Error(result.error || 'Unable to generate analytics. Please try again.');
             }
+            setData(result.data);
+            setSummary(result.summary);
+            setAppliedFilterValues(filters);
+            setAppliedStart(result.date_range?.start_date || null);
+            setAppliedEnd(result.date_range?.end_date || null);
+            if (result.allowed_ranges) setAllowedRanges(result.allowed_ranges.filter((range: string) => range !== 'custom'));
         } catch (error) {
             console.error("Failed to fetch reports:", error);
+            setLoadError(error instanceof Error ? error.message : 'Unable to generate analytics. Please try again.');
         } finally {
-            setLoading(false);
+            setIsLoading(false);
         }
     };
 
+    useEffect(() => {
+        if (initialLoadStarted.current) return;
+        initialLoadStarted.current = true;
+        void fetchReports({
+            mode: 'session',
+            academicSession: initialAcademicSession,
+            dateRange: '',
+            customStart: '',
+            customEnd: '',
+        });
+    }, []);
+
+    const applyDraftFilters = () => {
+        const filters: AppliedAnalyticsFilters = activeFilterMode === 'session'
+            ? {
+                mode: 'session',
+                academicSession: draftFilterValues.academicSession || 'all',
+                dateRange: '',
+                customStart: '',
+                customEnd: '',
+            }
+            : {
+                mode: 'period',
+                academicSession: '',
+                dateRange: draftFilterValues.dateRange || 'last_6_months',
+                customStart: draftFilterValues.customStart,
+                customEnd: draftFilterValues.customEnd,
+            };
+        void fetchReports(filters);
+    };
+
     const getActiveFilterLabel = () => {
-        if (academicSession && academicSession !== 'all') return `Academic Session: ${academicSession}`;
-        if (academicSession === 'all' && !dateRange) return 'Academic Session: All Sessions';
-        if (dateRange === 'custom' && appliedStart && appliedEnd) {
+        if (appliedFilterValues.mode === 'session') {
+            return appliedFilterValues.academicSession && appliedFilterValues.academicSession !== 'all'
+                ? `Academic Session: ${appliedFilterValues.academicSession}`
+                : 'Academic Session: All Sessions';
+        }
+        if (appliedFilterValues.dateRange === 'custom' && appliedStart && appliedEnd) {
             return `Data Period: ${new Date(appliedStart).toLocaleDateString()} to ${new Date(appliedEnd).toLocaleDateString()}`;
         }
-        if (dateRange === 'all_time') return 'Data Period: All Time';
-        if (dateRange) return `Data Period: ${dateRange.replaceAll('_', ' ')}`;
-        return 'Academic Session: All Sessions';
+        if (appliedFilterValues.dateRange === 'all_time') return 'Data Period: All Time';
+        return `Data Period: ${(appliedFilterValues.dateRange || 'last_6_months').replaceAll('_', ' ')}`;
     };
 
     const filteredData = data.filter(t => {
@@ -213,10 +249,8 @@ export default function PerformanceReport() {
     };
 
     const handleExportPDF = async () => {
-        setLoading(true);
         if (!TICK_IMG_B64) TICK_IMG_B64 = await loadBase64Image("https://ik.imagekit.io/nouse/New%20Folder/green%20tick");
         if (!CROSS_IMG_B64) CROSS_IMG_B64 = await loadBase64Image("https://ik.imagekit.io/nouse/New%20Folder/cross");
-        setLoading(false);
 
         const doc = new jsPDF();
 
@@ -810,18 +844,6 @@ export default function PerformanceReport() {
         URL.revokeObjectURL(url);
     };
 
-    if (loading) {
-        return (
-            <div className="flex flex-col items-center justify-center py-24 space-y-4">
-                <div className="relative">
-                    <div className="w-12 h-12 border-4 border-indigo-200 border-t-indigo-600 rounded-full animate-spin"></div>
-                    <TrendingUp className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 text-indigo-600 h-5 w-5" />
-                </div>
-                <p className="text-slate-500 font-medium animate-pulse">Analyzing faculty performance...</p>
-            </div>
-        );
-    }
-
     return (
         <div className="space-y-8 animate-in fade-in duration-500">
             {/* Header and Controls */}
@@ -831,33 +853,49 @@ export default function PerformanceReport() {
                     <p className="text-sm text-slate-500 mt-1">Analytics and insights for faculty feedback</p>
                 </div>
                 
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3 w-full md:w-auto">
-                    <div className="space-y-1 min-w-0">
+                <div className="flex w-full flex-col items-stretch gap-3 md:w-auto md:min-w-[360px]">
+                    <div role="tablist" aria-label="Analytics filter mode" className="relative grid h-10 w-full grid-cols-2 rounded-full border border-slate-200 bg-slate-100 p-1 shadow-inner">
+                        <span aria-hidden="true" className={cn(
+                            "absolute bottom-1 left-1 top-1 w-[calc(50%-0.25rem)] rounded-full bg-white shadow-sm ring-1 ring-slate-200/70 transition-transform duration-300 ease-out",
+                            activeFilterMode === 'period' && "translate-x-full"
+                        )} />
+                        <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activeFilterMode === 'session'}
+                            onClick={() => {
+                                if (activeFilterMode === 'session') return;
+                                setActiveFilterMode('session');
+                                setDraftFilterValues({ academicSession: initialAcademicSession, dateRange: '', customStart: '', customEnd: '' });
+                            }}
+                            className={cn("relative z-10 rounded-full px-3 text-xs font-semibold transition-colors", activeFilterMode === 'session' ? "text-slate-900" : "text-slate-500 hover:text-slate-700")}
+                        >Academic Session</button>
+                        <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activeFilterMode === 'period'}
+                            onClick={() => {
+                                if (activeFilterMode === 'period') return;
+                                setActiveFilterMode('period');
+                                setDraftFilterValues({ academicSession: '', dateRange: 'last_6_months', customStart: '', customEnd: '' });
+                            }}
+                            className={cn("relative z-10 rounded-full px-3 text-xs font-semibold transition-colors", activeFilterMode === 'period' ? "text-slate-900" : "text-slate-500 hover:text-slate-700")}
+                        >Data Period</button>
+                    </div>
+                    {activeFilterMode === 'session' && <div className="space-y-1 min-w-0">
                         <span className="pl-1 text-[10px] font-black uppercase tracking-wider text-slate-400">Academic Session</span>
                         <div className="grid grid-cols-[minmax(0,1.8fr)_minmax(0,1fr)] gap-2">
                             <Select
-                                value={academicSession === 'all' || !academicSession ? 'all' : parseAcademicSession(academicSession).period}
+                                value={draftFilterValues.academicSession === 'all' || !draftFilterValues.academicSession ? 'all' : parseAcademicSession(draftFilterValues.academicSession).period}
                                 onValueChange={(period) => {
                                     if (period === 'all') {
-                                        setAcademicSession('all');
-                                        setDateRange('');
-                                        setCustomStart('');
-                                        setCustomEnd('');
-                                        setAppliedStart(null);
-                                        setAppliedEnd(null);
+                                        setDraftFilterValues((current) => ({ ...current, academicSession: 'all' }));
                                         return;
                                     }
-                                    const parsed = parseAcademicSession(academicSession);
-                                    const fallbackYear = parseAcademicSession(getDefaultAcademicSession()).year;
+                                    const parsed = parseAcademicSession(draftFilterValues.academicSession);
+                                    const fallbackYear = parseAcademicSession(initialAcademicSession).year;
                                     const next = buildAcademicSession(period as AcademicSessionPeriod, parsed.year || fallbackYear);
-                                    if (next) {
-                                        setAcademicSession(next);
-                                        setDateRange('');
-                                        setCustomStart('');
-                                        setCustomEnd('');
-                                        setAppliedStart(null);
-                                        setAppliedEnd(null);
-                                    }
+                                    if (next) setDraftFilterValues((current) => ({ ...current, academicSession: next }));
                                 }}
                             >
                                 <SelectTrigger className="h-10 min-w-[190px] rounded-xl border-slate-200 text-xs font-semibold">
@@ -870,19 +908,12 @@ export default function PerformanceReport() {
                                 </SelectContent>
                             </Select>
                             <Select
-                                value={parseAcademicSession(academicSession).year || parseAcademicSession(getDefaultAcademicSession()).year}
-                                disabled={academicSession === 'all' || !academicSession}
+                                value={parseAcademicSession(draftFilterValues.academicSession).year || parseAcademicSession(initialAcademicSession).year}
+                                disabled={draftFilterValues.academicSession === 'all'}
                                 onValueChange={(year) => {
-                                    const parsed = parseAcademicSession(academicSession);
-                                    const next = buildAcademicSession(parsed.period, year);
-                                    if (next) {
-                                        setAcademicSession(next);
-                                        setDateRange('');
-                                        setCustomStart('');
-                                        setCustomEnd('');
-                                        setAppliedStart(null);
-                                        setAppliedEnd(null);
-                                    }
+                                    const parsed = parseAcademicSession(draftFilterValues.academicSession);
+                                    const next = buildAcademicSession(parsed.period || parseAcademicSession(initialAcademicSession).period, year);
+                                    if (next) setDraftFilterValues((current) => ({ ...current, academicSession: next }));
                                 }}
                             >
                                 <SelectTrigger className="h-10 min-w-[92px] rounded-xl border-slate-200 text-xs font-semibold">
@@ -893,24 +924,53 @@ export default function PerformanceReport() {
                                 </SelectContent>
                             </Select>
                         </div>
-                    </div>
+                    </div>}
+                    {activeFilterMode === 'period' && <div className="space-y-1 min-w-0">
+                    <span className="pl-1 text-[10px] font-black uppercase tracking-wider text-slate-400">Data Period</span>
                     <DateRangeSelector 
-                        value={dateRange}
+                        value={draftFilterValues.dateRange}
                         onChange={(rangeKey, start, end) => {
-                            setAcademicSession('');
-                            setDateRange(rangeKey);
-                            setCustomStart(start || '');
-                            setCustomEnd(end || '');
-                            setAppliedStart(null);
-                            setAppliedEnd(null);
+                            setDraftFilterValues((current) => ({
+                                ...current,
+                                dateRange: rangeKey,
+                                customStart: start || '',
+                                customEnd: end || '',
+                            }));
                         }}
                         allowedRanges={allowedRanges}
-                        startDate={customStart}
-                        endDate={customEnd}
+                        startDate={draftFilterValues.customStart}
+                        endDate={draftFilterValues.customEnd}
+                        variant="compact"
                     />
+                    </div>}
+                    <button
+                        type="button"
+                        onClick={applyDraftFilters}
+                        disabled={isLoading || (activeFilterMode === 'period' && draftFilterValues.dateRange === 'custom' && (!draftFilterValues.customStart || !draftFilterValues.customEnd))}
+                        className="inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 text-sm font-bold text-white shadow-sm transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                        Apply Filters
+                    </button>
+                    <span className="text-[11px] font-medium text-slate-500">Applied: {getActiveFilterLabel()}</span>
                 </div>
             </div>
 
+            {isLoading && data.length > 0 && (
+                <div role="status" className="flex items-center gap-2 rounded-lg border border-indigo-100 bg-indigo-50/70 px-3 py-2 text-xs font-medium text-indigo-700">
+                    <RefreshCw size={14} className="animate-spin" /> Updating analytics. Current results remain visible.
+                </div>
+            )}
+            {loadError && data.length > 0 && (
+                <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">{loadError}</div>
+            )}
+            {isLoading && data.length === 0 ? (
+                <div className="flex min-h-56 flex-col items-center justify-center gap-3 rounded-2xl border border-slate-200 bg-white text-slate-500">
+                    <RefreshCw size={24} className="animate-spin text-indigo-600" />
+                    <p className="text-sm font-medium">Loading analytics…</p>
+                </div>
+            ) : loadError && data.length === 0 ? (
+                <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{loadError}</div>
+            ) : <>
             {/* Summary Cards */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-6">
                 {[
@@ -1073,12 +1133,6 @@ export default function PerformanceReport() {
                             <FileText size={18} />
                             Export DOC
                         </button>
-                        <button
-                            onClick={() => fetchReports()}
-                            className="p-2.5 bg-white border border-slate-300 text-slate-600 rounded-xl hover:bg-slate-50 transition-all shadow-sm active:scale-95"
-                        >
-                            <RefreshCw size={18} />
-                        </button>
                     </div>
                 </div>
 
@@ -1165,6 +1219,8 @@ export default function PerformanceReport() {
                     )}
                 </div>
             </div>
+
+            </>}
 
             {/* Teacher Profile Modal */}
             <AnimatePresence>
