@@ -1002,6 +1002,9 @@ def admin_get_table_data(request, table_name):
                     row[field] = value
                 except:
                     row[field] = None
+            if model.__name__ == 'Academic_Allocation':
+                row['TeacherName'] = obj.TeacherID.FullName
+                row['SubjectName'] = obj.SubjectCode.SubjectName
             data.append(row)
         
         # Get primary key field
@@ -1577,11 +1580,15 @@ def admin_teacher_report(request):
             'AllocationID__TeacherID__FullName',
             'AllocationID__SubjectCode__SubjectCode',
             'AllocationID__SubjectCode__SubjectName',
+            'AllocationID_id',
             *q_fields,
         ).iterator(chunk_size=2000)
 
+        allocation_response_counts = {}
         for row in feedback_rows:
             teacher_id, full_name, subject_code, subject_name = row[:4]
+            allocation_id = row[4]
+            allocation_response_counts[allocation_id] = allocation_response_counts.get(allocation_id, 0) + 1
             teacher = teacher_metrics.setdefault(teacher_id, {
                 'full_name': full_name,
                 'response_count': 0,
@@ -1599,7 +1606,7 @@ def admin_teacher_report(request):
             })
             subject['response_count'] += 1
 
-            for i, val in enumerate(row[4:]):
+            for i, val in enumerate(row[5:]):
                 if val is not None:
                     score = float(val)
                     qkey = f'q{i+1}'
@@ -1624,22 +1631,47 @@ def admin_teacher_report(request):
             }
 
         report_data = []
-        teacher_ids = list(teacher_metrics)
         # Keep assignments in the same role scope as feedback so HODs only see
-        # subjects allocated in their authorized branches.
+        # teachers and subjects allocated in their authorized branches. Session
+        # reports use allocations from that session; date-period reports use the
+        # teacher's allocated subjects as the comparison universe.
         allocation_qs = apply_role_filters(
             request.user,
             Academic_Allocation.objects.select_related('SubjectCode', 'TeacherID'),
             Academic_Allocation,
-        ).filter(TeacherID__TeacherID__in=teacher_ids)
-        assigned_subjects = {}
+        )
+        if academic_session and academic_session != 'all':
+            allocation_qs = allocation_qs.filter(AcademicSession=academic_session)
+        assigned_allocations = {}
+        teacher_profiles = {}
         for allocation in allocation_qs.iterator(chunk_size=500):
-            teacher_subjects = assigned_subjects.setdefault(allocation.TeacherID_id, {})
+            teacher_id = allocation.TeacherID_id
+            teacher_profiles[teacher_id] = {
+                'teacher_id': teacher_id,
+                'full_name': allocation.TeacherID.FullName,
+            }
             subject = allocation.SubjectCode
-            teacher_subjects[subject.SubjectCode] = {
+            assigned_allocations.setdefault(teacher_id, []).append({
+                'allocation_id': allocation.AllocationID,
                 'subject_code': subject.SubjectCode,
                 'subject_name': subject.SubjectName,
-            }
+                'branch': allocation.TargetBranch,
+                'year': allocation.Target_Year,
+                'semester': allocation.Target_Semester,
+                'section': allocation.Target_Section,
+                'academic_session': allocation.AcademicSession,
+                'teacher_id': teacher_id,
+                'teacher_name': allocation.TeacherID.FullName,
+                'response_count': allocation_response_counts.get(allocation.AllocationID, 0),
+            })
+        for teacher_id, profile in teacher_profiles.items():
+            teacher_metrics.setdefault(teacher_id, {
+                'full_name': profile['full_name'],
+                'response_count': 0,
+                'per_question_scores': {f'q{i+1}': {} for i in range(10)},
+                'raw_score_counts': {},
+                'subject_groups': {},
+            })
 
         summary = {
             'excellent': 0,
@@ -1658,6 +1690,30 @@ def admin_teacher_report(request):
             subject_groups = group['subject_groups']
 
             if not raw_score_counts:
+                no_feedback_subjects = sorted(
+                    (item for item in assigned_allocations.get(tid, []) if item['response_count'] == 0),
+                    key=lambda item: (item['subject_name'].lower(), item['subject_code'], item['branch'], item['year'], item['semester'], item['section'], item['allocation_id']),
+                )
+                report_data.append({
+                    'teacher_id': tid,
+                    'full_name': fname,
+                    'average_rating': None,
+                    'response_count': 0,
+                    'category': 'No Feedback',
+                    'std_deviation': None,
+                    'rating_consistency': 'Unavailable',
+                    'consistency_threshold': None,
+                    'minimum_responses': MIN_RESPONSES,
+                    'category_explanation': 'No feedback responses were received for this teacher during the selected reporting period.',
+                    'question_stats': {},
+                    'subject_performance': [],
+                    'subjects_with_insufficient_feedback': [],
+                    'subjects_without_feedback': no_feedback_subjects,
+                    'subjects_with_feedback_count': 0,
+                    'subjects_with_insufficient_feedback_count': 0,
+                    'subjects_without_feedback_count': len({item['subject_code'] for item in no_feedback_subjects}),
+                    'pending_allocations_count': len(no_feedback_subjects),
+                })
                 continue
 
             # Trimmed mean for overall rating
@@ -1684,22 +1740,21 @@ def admin_teacher_report(request):
                 overall_avg, rcount, std, category
             )
 
-            # Add zero-response allocated subjects too, so the report can
-            # clearly distinguish missing feedback from an unassigned subject.
-            for subject_code, subject in assigned_subjects.get(tid, {}).items():
-                subject_groups.setdefault(subject_code, {
-                    **subject,
-                    'per_question_scores': {f'q{i+1}': {} for i in range(10)},
-                    'raw_score_counts': {},
-                    'response_count': 0,
-                })
-
             subject_performance = []
+            subjects_with_insufficient_feedback = []
             for subject in subject_groups.values():
                 subject_raw_score_counts = subject['raw_score_counts']
                 subject_count = subject['response_count']
                 subject_avg = _trimmed_mean_from_counts(subject_raw_score_counts) if subject_raw_score_counts else 0.0
                 subject_avg = max(0.0, min(5.0, subject_avg))
+                if subject_count < MIN_RESPONSES:
+                    subjects_with_insufficient_feedback.append({
+                        'subject_code': subject['subject_code'],
+                        'subject_name': subject['subject_name'],
+                        'response_count': subject_count,
+                        'minimum_responses': MIN_RESPONSES,
+                    })
+                    continue
                 subject_std = round(_std_dev_from_counts(subject_raw_score_counts), 2)
                 subject_category = _get_category(subject_avg, subject_count, subject_std)
                 subject_question_stats = {
@@ -1722,6 +1777,11 @@ def admin_teacher_report(request):
                     'question_stats': subject_question_stats if subject_count else {},
                 })
             subject_performance.sort(key=lambda item: (item['subject_name'].lower(), item['subject_code']))
+            subjects_with_insufficient_feedback.sort(key=lambda item: (item['subject_name'].lower(), item['subject_code']))
+            subjects_without_feedback = sorted(
+                (item for item in assigned_allocations.get(tid, []) if item['response_count'] == 0),
+                key=lambda item: (item['subject_name'].lower(), item['subject_code'], item['branch'], item['year'], item['semester'], item['section'], item['allocation_id']),
+            )
             
             if category == "Excellent":
                 summary['excellent'] += 1
@@ -1747,10 +1807,19 @@ def admin_teacher_report(request):
                 'category_explanation': category_explanation,
                 'question_stats': question_stats,
                 'subject_performance': subject_performance,
+                'subjects_with_insufficient_feedback': subjects_with_insufficient_feedback,
+                'subjects_without_feedback': subjects_without_feedback,
+                'subjects_with_feedback_count': len(subject_performance) + len(subjects_with_insufficient_feedback),
+                'subjects_with_insufficient_feedback_count': len(subjects_with_insufficient_feedback),
+                'subjects_without_feedback_count': len({item['subject_code'] for item in subjects_without_feedback}),
+                'pending_allocations_count': len(subjects_without_feedback),
             })
             
         # Sort report_data by average_rating descending
-        report_data.sort(key=lambda x: x['average_rating'], reverse=True)
+        report_data.sort(
+            key=lambda item: (item['average_rating'] is not None, item['average_rating'] or 0),
+            reverse=True,
+        )
 
         return JsonResponse({
             'status': 'ok',

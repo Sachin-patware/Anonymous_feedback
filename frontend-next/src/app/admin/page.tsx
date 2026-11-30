@@ -44,6 +44,24 @@ export interface AccessGrantItem {
     created_by: string;
 }
 
+interface PendingAllocationPrefill {
+    AllocationID: number;
+    TeacherID: string;
+    SubjectCode: string;
+    TargetBranch: string;
+    Target_Year: number;
+    Target_Semester: number;
+    Target_Section: number;
+    AcademicSession: string;
+    TeacherName: string;
+    SubjectName: string;
+}
+
+interface AllocationTableRow extends Omit<PendingAllocationPrefill, 'TeacherName' | 'SubjectName'> {
+    TeacherName: string;
+    SubjectName: string;
+}
+
 interface Table {
     table_name: string;
     model_name: string;
@@ -799,6 +817,8 @@ export default function AdminDashboard() {
     const [genYear, setGenYear] = useState('');
     const [genSem, setGenSem] = useState('');
     const [genSection, setGenSection] = useState('');
+    const [pendingAllocation, setPendingAllocation] = useState<PendingAllocationPrefill | null>(null);
+    const [isLoadingAllocationPrefill, setIsLoadingAllocationPrefill] = useState(false);
     const [genMaxResponses, setGenMaxResponses] = useState<string>('60');
     const [genDuration, setGenDuration] = useState<string>('15');
     const [advancedLinkUrl, setAdvancedLinkUrl] = useState('');
@@ -878,7 +898,8 @@ export default function AdminDashboard() {
             if (result.status === 'ok' && result.default_session) {
                 setTableAcademicSession(result.default_session);
                 setGrantAcademicSession(result.default_session);
-                setGenSession(result.default_session);
+                const hasAllocationHandoff = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('allocationId');
+                if (!hasAllocationHandoff) setGenSession(result.default_session);
             }
         } catch (error) {
             console.error('Failed to load available academic sessions:', error);
@@ -925,6 +946,54 @@ export default function AdminDashboard() {
             }
         }
     }, [router, fetchAcademicSessions]);
+
+    useEffect(() => {
+        const params = new URLSearchParams(window.location.search);
+        if (params.get('tab') !== 'access') return;
+        setActiveTab('access');
+        const allocationId = params.get('allocationId');
+        if (!allocationId || !/^\d+$/.test(allocationId)) return;
+
+        let cancelled = false;
+        const loadAuthorizedAllocation = async () => {
+            setIsLoadingAllocationPrefill(true);
+            setPendingAllocation(null);
+            try {
+                const filters = encodeURIComponent(JSON.stringify({ AllocationID: allocationId }));
+                const response = await apiFetch(`/dashboard-admin/table/academic_allocation/?filters=${filters}&page=1&page_size=2`);
+                const result: { status: string; data?: AllocationTableRow[]; error?: string } = await response.json();
+                const allocation = result.status === 'ok' ? result.data?.find((row) => String(row.AllocationID) === allocationId) : null;
+                if (!response.ok || !allocation) {
+                    throw new Error(result.error || 'This allocation is unavailable or you do not have permission to access it.');
+                }
+                if (cancelled) return;
+                const details: PendingAllocationPrefill = {
+                    AllocationID: Number(allocation.AllocationID),
+                    TeacherID: String(allocation.TeacherID),
+                    SubjectCode: String(allocation.SubjectCode),
+                    TargetBranch: String(allocation.TargetBranch),
+                    Target_Year: Number(allocation.Target_Year),
+                    Target_Semester: Number(allocation.Target_Semester),
+                    Target_Section: Number(allocation.Target_Section),
+                    AcademicSession: String(allocation.AcademicSession),
+                    TeacherName: String(allocation.TeacherName || ''),
+                    SubjectName: String(allocation.SubjectName || ''),
+                };
+                setPendingAllocation(details);
+                setGenSession(details.AcademicSession);
+                setGenBranch(details.TargetBranch);
+                setGenYear(String(details.Target_Year));
+                setGenSem(String(details.Target_Semester));
+                setGenSection(String(details.Target_Section));
+            } catch (error) {
+                if (!cancelled) showToast(error instanceof Error ? error.message : 'Unable to validate the selected allocation.', 'error');
+            } finally {
+                if (!cancelled) setIsLoadingAllocationPrefill(false);
+            }
+        };
+        void loadAuthorizedAllocation();
+        return () => { cancelled = true; };
+    }, []);
 
     useEffect(() => {
         if (activeTab === 'access') {
@@ -1769,6 +1838,21 @@ export default function AdminDashboard() {
                         </div>
 
                         <div className="p-6 space-y-5 flex-1">
+                            {(isLoadingAllocationPrefill || pendingAllocation) && (
+                                <div className="rounded-xl border border-indigo-100 bg-indigo-50/70 p-4">
+                                    {isLoadingAllocationPrefill ? (
+                                        <p className="flex items-center gap-2 text-sm font-semibold text-indigo-700"><Loader2 size={16} className="animate-spin" /> Verifying selected allocation…</p>
+                                    ) : pendingAllocation && (
+                                        <>
+                                            <p className="text-[11px] font-black uppercase tracking-wide text-indigo-700">Verified allocation · #{pendingAllocation.AllocationID}</p>
+                                            <p className="mt-1 text-sm font-bold text-slate-800">{pendingAllocation.SubjectName} ({pendingAllocation.SubjectCode})</p>
+                                            <p className="mt-1 text-xs text-slate-600">{pendingAllocation.TargetBranch} · Year {pendingAllocation.Target_Year} · Semester {pendingAllocation.Target_Semester} · Section {pendingAllocation.Target_Section} · {pendingAllocation.AcademicSession}</p>
+                                            <p className="mt-1 text-xs text-slate-500">Teacher: {pendingAllocation.TeacherName} ({pendingAllocation.TeacherID})</p>
+                                            <p className="mt-2 text-xs font-medium text-indigo-700">Review the preselected values below, then use the existing Create Link action when ready.</p>
+                                        </>
+                                    )}
+                                </div>
+                            )}
                             {/* Academic Session */}
                             <div className="space-y-1.5">
                                 <span className="text-[11px] font-black text-slate-400 ml-1 uppercase">Feedback Conducting Session</span>

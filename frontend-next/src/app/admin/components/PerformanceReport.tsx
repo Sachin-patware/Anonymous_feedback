@@ -10,7 +10,7 @@ import { FEEDBACK_QUESTIONS } from '@/app/dashboard/feedbackQuestions';
 import {
     TrendingUp, Users, Award, AlertCircle,
     Search, Download, Filter, RefreshCw, X, ChevronRight, ChevronDown,
-    Star, MessageSquare, BookOpen, Clock, Target, Activity, FileDown, FileText
+    Star, MessageSquare, BookOpen, Clock, Target, Activity, FileDown, FileText, ExternalLink
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { getRatingPresentation } from '@/lib/rating';
@@ -42,10 +42,29 @@ interface SubjectPerformanceStat {
     question_stats: Record<string, number>;
 }
 
+interface SubjectWithoutFeedbackStat {
+    allocation_id: number;
+    subject_code: string;
+    subject_name: string;
+    branch: string;
+    year: number;
+    semester: number;
+    section: number;
+    academic_session: string;
+    teacher_id: string;
+    teacher_name: string;
+    response_count: number;
+}
+
+interface SubjectWithInsufficientFeedbackStat extends SubjectWithoutFeedbackStat {
+    response_count: number;
+    minimum_responses: number;
+}
+
 interface TeacherStat {
     teacher_id: string;
     full_name: string;
-    average_rating: number;
+    average_rating: number | null;
     response_count: number;
     category: string;
     std_deviation?: number;
@@ -54,10 +73,13 @@ interface TeacherStat {
     minimum_responses?: number;
     category_explanation?: string;
     subject_performance?: SubjectPerformanceStat[];
-    question_stats: {
-        q1: number; q2: number; q3: number; q4: number; q5: number;
-        q6: number; q7: number; q8: number; q9: number; q10: number;
-    };
+    subjects_with_insufficient_feedback?: SubjectWithInsufficientFeedbackStat[];
+    subjects_without_feedback?: SubjectWithoutFeedbackStat[];
+    subjects_with_feedback_count?: number;
+    subjects_with_insufficient_feedback_count?: number;
+    subjects_without_feedback_count?: number;
+    pending_allocations_count?: number;
+    question_stats: Record<string, number>;
 }
 
 const QUESTION_LABELS: Record<string, string> = Object.fromEntries(
@@ -224,12 +246,35 @@ export default function PerformanceReport() {
         return `Data Period: ${(appliedFilterValues.dateRange || 'last_6_months').replaceAll('_', ' ')}`;
     };
 
+    const goToAccessControl = (allocation: SubjectWithoutFeedbackStat) => {
+        const params = new URLSearchParams({
+            tab: 'access',
+            allocationId: String(allocation.allocation_id),
+            subjectCode: allocation.subject_code,
+            subjectName: allocation.subject_name,
+            branch: allocation.branch,
+            year: String(allocation.year),
+            semester: String(allocation.semester),
+            section: String(allocation.section),
+            session: allocation.academic_session,
+            teacherId: allocation.teacher_id,
+            teacherName: allocation.teacher_name,
+        });
+        window.location.assign(`/admin?${params.toString()}`);
+    };
+
     const filteredData = data.filter(t => {
         const matchesSearch = t.full_name.toLowerCase().includes(search.toLowerCase()) ||
             t.teacher_id.toLowerCase().includes(search.toLowerCase());
         const matchesCategory = categoryFilter ? t.category === categoryFilter : true;
         return matchesSearch && matchesCategory;
     });
+    const pendingAllocationGroups = Object.values((selectedTeacher?.subjects_without_feedback ?? []).reduce<Record<string, { subject_name: string; subject_code: string; allocations: SubjectWithoutFeedbackStat[] }>>((groups, allocation) => {
+        const key = allocation.subject_code;
+        groups[key] ??= { subject_name: allocation.subject_name, subject_code: allocation.subject_code, allocations: [] };
+        groups[key].allocations.push(allocation);
+        return groups;
+    }, {}));
 
     const pieData = summary ? [
         { name: 'Excellent', value: summary.excellent },
@@ -238,7 +283,15 @@ export default function PerformanceReport() {
         { name: 'Insufficient Data', value: summary.insufficient_data }
     ].filter(v => v.value > 0) : [];
 
-    const topPerformers = [...data].sort((a, b) => b.average_rating - a.average_rating).slice(0, 5);
+    const ratedTeachers = data.filter((teacher) => teacher.average_rating !== null && teacher.response_count > 0);
+    const topPerformers = [...ratedTeachers]
+        .sort((a, b) => (b.average_rating ?? 0) - (a.average_rating ?? 0))
+        .slice(0, 5);
+    const noFeedbackMessage = appliedFilterValues.mode === 'session'
+        ? appliedFilterValues.academicSession === 'all'
+            ? 'No feedback responses were received for these subjects during the selected sessions.'
+            : 'No feedback responses were received for these subjects during this academic session.'
+        : 'No feedback responses were received for these subjects during the selected data period.';
 
     const getRadarData = (teacher: TeacherStat) => {
         return Object.entries(teacher.question_stats).map(([key, value]) => ({
@@ -273,7 +326,7 @@ export default function PerformanceReport() {
 
         autoTable(doc, {
             startY: 49,
-            head: [['Total Faculty', 'Excellent', 'Good', 'Need Improvement']],
+            head: [['Teachers with Feedback', 'Excellent', 'Good', 'Need Improvement']],
             body: [[
                 summary?.total_teachers || 0,
                 summary?.excellent || 0,
@@ -296,7 +349,7 @@ export default function PerformanceReport() {
             return [
                 t.teacher_id,
                 t.full_name,
-                t.average_rating.toString(),
+                t.average_rating == null ? 'Unavailable' : t.average_rating.toFixed(2),
                 t.response_count.toString(),
                 verdictStatus
             ];
@@ -356,12 +409,15 @@ export default function PerformanceReport() {
     const handleExportTeacherPDF = (teacher: TeacherStat) => {
         const doc = new jsPDF();
         const getLastTableY = () => (doc as jsPDF & { lastAutoTable: { finalY: number } }).lastAutoTable.finalY;
+        const teacherHasFeedback = teacher.response_count > 0;
+        const teacherRating = teacher.average_rating == null ? 'Unavailable' : `${teacher.average_rating.toFixed(2)} / 5.0`;
 
         const pageWidth = doc.internal.pageSize.getWidth();
         const categoryColors: Record<string, [number, number, number]> = {
             Excellent: [5, 150, 105],
             Good: [37, 99, 235],
             'Insufficient Data': [147, 51, 234],
+            'No Feedback': [100, 116, 139],
         };
         const categoryColor = categoryColors[teacher.category] ?? [225, 29, 72];
         const periodText = getActiveFilterLabel();
@@ -401,7 +457,7 @@ export default function PerformanceReport() {
         autoTable(doc, {
             startY: 70,
             head: [['OVERALL RATING', 'TOTAL FEEDBACKS', 'PERFORMANCE CATEGORY']],
-            body: [[`${teacher.average_rating.toFixed(2)} / 5.0`, teacher.response_count.toString(), teacher.category]],
+            body: [[teacherRating, teacher.response_count.toString(), teacher.category]],
             theme: 'grid',
             headStyles: { fillColor: [67, 56, 202], textColor: 255, fontSize: 8, fontStyle: 'bold', halign: 'center' },
             bodyStyles: { textColor: [30, 41, 59], fontSize: 12, fontStyle: 'bold', halign: 'center', cellPadding: 5 },
@@ -413,18 +469,18 @@ export default function PerformanceReport() {
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(14);
         doc.setTextColor(30, 41, 59);
-        doc.text('Why This Rating?', 14, sectionY);
+        doc.text(teacherHasFeedback ? 'Why This Rating?' : 'Report Availability', 14, sectionY);
         doc.setDrawColor(199, 210, 254);
         doc.setLineWidth(0.7);
         doc.line(14, sectionY + 3, pageWidth - 14, sectionY + 3);
         autoTable(doc, {
             startY: sectionY + 6,
-            body: [
-                ['Average Score', `${teacher.average_rating.toFixed(2)} / 5.0`],
+            body: teacherHasFeedback ? [
+                ['Average Score', teacherRating],
                 ['Standard Deviation', teacher.std_deviation != null ? teacher.std_deviation.toFixed(2) : 'Unavailable'],
                 ['Rating Consistency', `${teacher.rating_consistency ?? 'Unavailable'}${teacher.consistency_threshold != null && teacher.rating_consistency ? ` (std. dev. threshold: ${teacher.consistency_threshold.toFixed(2)})` : ''}`],
                 ['Final Classification', teacher.category],
-            ],
+            ] : [[teacher.category_explanation || 'No feedback responses were received for this teacher during the selected reporting period.']],
             theme: 'grid',
             styles: { fontSize: 9, cellPadding: 3.2, textColor: [51, 65, 85], lineColor: [226, 232, 240], lineWidth: 0.2 },
             columnStyles: { 0: { cellWidth: 72, fontStyle: 'bold', fillColor: [248, 250, 252] }, 1: { cellWidth: pageWidth - 100 } },
@@ -469,7 +525,7 @@ export default function PerformanceReport() {
             ];
         });
 
-        autoTable(doc, {
+        if (parametersBody.length > 0) autoTable(doc, {
             startY: sectionY + 10,
             head: [['EVALUATION PARAMETER', 'SCORE', 'VERDICT']],
             body: parametersBody,
@@ -490,6 +546,7 @@ export default function PerformanceReport() {
                 }
             }
         });
+        else doc.text('No feedback responses are available for the selected reporting period.', 14, sectionY + 10);
 
         const subjectReports = teacher.subject_performance ?? [];
         if (subjectReports.length > 0) {
@@ -508,13 +565,15 @@ export default function PerformanceReport() {
             doc.setTextColor(100, 116, 139);
             doc.text('Average rating by subject (scale: 0 to 5)', 14, subjectY);
             subjectY += 5;
+            doc.text(`Subjects with feedback: ${teacher.subjects_with_feedback_count ?? subjectReports.length}  |  Insufficient responses: ${teacher.subjects_with_insufficient_feedback_count ?? 0}  |  No feedback: ${teacher.subjects_without_feedback_count ?? 0}`, 14, subjectY);
+            subjectY += 6;
 
             for (const subject of subjectReports) {
                 if (subjectY > 270) {
                     doc.addPage();
                     subjectY = 20;
                 }
-                const label = `${subject.subject_name} (${subject.subject_code})`;
+                const label = `${subject.subject_name} (${subject.subject_code}) · ${subject.response_count} responses`;
                 doc.setFont('helvetica', 'normal');
                 doc.setFontSize(8);
                 doc.setTextColor(51, 65, 85);
@@ -586,6 +645,35 @@ export default function PerformanceReport() {
             }
         }
 
+        const insufficientSubjects = teacher.subjects_with_insufficient_feedback ?? [];
+        const noFeedbackSubjects = teacher.subjects_without_feedback ?? [];
+        if (insufficientSubjects.length || noFeedbackSubjects.length) {
+            let listY = getLastTableY() + 12;
+            if (listY > 250) { doc.addPage(); listY = 20; }
+            if (insufficientSubjects.length) {
+                doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.setTextColor(71, 85, 105);
+                doc.text(`Subjects with insufficient feedback (${insufficientSubjects.length})`, 14, listY);
+                autoTable(doc, {
+                    startY: listY + 4,
+                    head: [['Subject', 'Code', 'Responses', 'Required']],
+                    body: insufficientSubjects.map((subject) => [subject.subject_name, subject.subject_code, subject.response_count, subject.minimum_responses]),
+                    theme: 'grid', headStyles: { fillColor: [100, 116, 139] }, styles: { fontSize: 8, cellPadding: 3 },
+                });
+                listY = getLastTableY() + 10;
+            }
+            if (noFeedbackSubjects.length) {
+                if (listY > 250) { doc.addPage(); listY = 20; }
+                doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.setTextColor(71, 85, 105);
+                doc.text(`Subjects Without Feedback (${teacher.subjects_without_feedback_count ?? new Set(noFeedbackSubjects.map((item) => item.subject_code)).size}; ${noFeedbackSubjects.length} class allocations)`, 14, listY);
+                autoTable(doc, {
+                    startY: listY + 4,
+                    head: [['Subject', 'Code', 'Branch', 'Year', 'Semester', 'Section', 'Academic Session', 'Status']],
+                    body: noFeedbackSubjects.map((item) => [item.subject_name, item.subject_code, item.branch, item.year, item.semester, item.section, item.academic_session, 'Feedback Pending']),
+                    theme: 'grid', styles: { fontSize: 8, cellPadding: 3 },
+                });
+            }
+        }
+
         const pageCount = doc.getNumberOfPages();
         for (let page = 1; page <= pageCount; page++) {
             doc.setPage(page);
@@ -607,7 +695,7 @@ export default function PerformanceReport() {
         const periodText = getActiveFilterLabel();
 
         const tableRows = filteredData.map(t => {
-            const categoryColor = t.category === 'Excellent' ? '#059669' :
+            const categoryColor = t.category === 'No Feedback' ? '#64748b' : t.category === 'Excellent' ? '#059669' :
                 t.category === 'Good' ? '#2563eb' :
                 t.category === 'Need Improvement' ? '#dc2626' : '#9333ea';
 
@@ -615,7 +703,7 @@ export default function PerformanceReport() {
                 <tr>
                     <td style="padding: 10px 14px; border: 1px solid #e2e8f0; font-family: monospace; font-size: 13px; color: #4338ca; font-weight: bold;">${t.teacher_id}</td>
                     <td style="padding: 10px 14px; border: 1px solid #e2e8f0; font-weight: bold; font-size: 13px; color: #1e293b;">${t.full_name}</td>
-                    <td style="padding: 10px 14px; border: 1px solid #e2e8f0; text-align: center; font-weight: bold; font-size: 13px; color: ${categoryColor};">${t.average_rating}</td>
+                    <td style="padding: 10px 14px; border: 1px solid #e2e8f0; text-align: center; font-weight: bold; font-size: 13px; color: ${categoryColor};">${t.average_rating == null ? 'Unavailable' : t.average_rating.toFixed(2)}</td>
                     <td style="padding: 10px 14px; border: 1px solid #e2e8f0; text-align: center; font-size: 13px;">${t.response_count}</td>
                     <td style="padding: 10px 14px; border: 1px solid #e2e8f0; text-align: center; font-weight: bold; font-size: 12px; color: ${categoryColor};">${t.category}</td>
                 </tr>
@@ -645,7 +733,7 @@ export default function PerformanceReport() {
                 <table class="grid-table">
                     <thead>
                         <tr>
-                            <th>Total Faculty</th>
+                            <th>Teachers with Feedback</th>
                             <th style="text-align: center;">Excellent</th>
                             <th style="text-align: center;">Good</th>
                             <th style="text-align: center;">Need Improvement</th>
@@ -695,6 +783,8 @@ export default function PerformanceReport() {
 
     const handleExportTeacherDOC = (teacher: TeacherStat) => {
         const periodText = getActiveFilterLabel();
+        const teacherHasFeedback = teacher.response_count > 0;
+        const teacherRating = teacher.average_rating == null ? 'Unavailable' : `${teacher.average_rating.toFixed(2)} / 5.0`;
 
         const parametersRows = Object.entries(teacher.question_stats).map(([key, value]) => {
             const rating = getRatingPresentation(value);
@@ -709,6 +799,8 @@ export default function PerformanceReport() {
         }).join('');
 
         const subjectReports = teacher.subject_performance ?? [];
+        const insufficientSubjects = teacher.subjects_with_insufficient_feedback ?? [];
+        const noFeedbackSubjects = teacher.subjects_without_feedback ?? [];
         const subjectComparisonRows = subjectReports.map((subject) => {
             const rating = getRatingPresentation(subject.average_rating);
             return `<tr>
@@ -786,20 +878,22 @@ export default function PerformanceReport() {
                     </thead>
                     <tbody>
                         <tr>
-                            <td style="font-size: 16px; font-weight: bold; color: #4338ca;">${teacher.average_rating} / 5.0</td>
+                            <td style="font-size: 16px; font-weight: bold; color: #4338ca;">${teacherRating}</td>
                             <td style="text-align: center; font-weight: bold; font-size: 14px;">${teacher.response_count}</td>
                             <td style="text-align: center; font-weight: bold; font-size: 13px;">${teacher.category}</td>
                         </tr>
                     </tbody>
                 </table>
 
-                <h2>Why This Rating?</h2>
+                <h2>${teacherHasFeedback ? 'Why This Rating?' : 'Report Availability'}</h2>
                 <table class="grid-table">
                     <tbody>
-                        <tr><td><strong>Average Score</strong></td><td>${teacher.average_rating.toFixed(2)} / 5.0</td></tr>
+                        ${teacherHasFeedback ? `<tr><td><strong>Average Score</strong></td><td>${teacherRating}</td></tr>` : `<tr><td colspan="2">${teacher.category_explanation || 'No feedback responses were received for this teacher during the selected reporting period.'}</td></tr>`}
+                        ${teacherHasFeedback ? `
                         <tr><td><strong>Standard Deviation</strong></td><td>${teacher.std_deviation != null ? teacher.std_deviation.toFixed(2) : 'Unavailable'}</td></tr>
                         <tr><td><strong>Rating Consistency</strong></td><td>${teacher.rating_consistency ?? 'Unavailable'}${teacher.consistency_threshold != null && teacher.rating_consistency ? ` (std. dev. threshold: ${teacher.consistency_threshold.toFixed(2)})` : ''}</td></tr>
                         <tr><td><strong>Final Classification</strong></td><td>${teacher.category}</td></tr>
+                        ` : ''}
                     </tbody>
                 </table>
                 <p style="background-color: #eef2ff; border: 1px solid #c7d2fe; padding: 12px; color: #475569; line-height: 1.5;">
@@ -808,13 +902,18 @@ export default function PerformanceReport() {
                 </p>
 
                 <h2>Subject-wise Performance</h2>
+                <p>Subjects with feedback: ${teacher.subjects_with_feedback_count ?? subjectReports.length}; insufficient responses: ${teacher.subjects_with_insufficient_feedback_count ?? 0}; without feedback: ${teacher.subjects_without_feedback_count ?? 0}.</p>
                 ${subjectReports.length > 0 ? `
                     <h3>Subject Performance Comparison</h3>
                     <table class="grid-table"><thead><tr><th>Subject</th><th>Code</th><th>Average Rating</th><th>Responses</th><th>Classification</th></tr></thead><tbody>${subjectComparisonRows}</tbody></table>
                     ${subjectDetailSections}
-                ` : '<p>No subject allocation data is available for this teacher.</p>'}
+                ` : ''}
+                ${insufficientSubjects.length ? `<h3>Subjects with insufficient feedback (${insufficientSubjects.length})</h3><table class="grid-table"><thead><tr><th>Subject</th><th>Code</th><th>Responses</th><th>Required</th></tr></thead><tbody>${insufficientSubjects.map((subject) => `<tr><td>${subject.subject_name}</td><td>${subject.subject_code}</td><td>${subject.response_count}</td><td>${subject.minimum_responses}</td></tr>`).join('')}</tbody></table>` : ''}
+                ${noFeedbackSubjects.length ? `<h3>Subjects Without Feedback (${teacher.subjects_without_feedback_count ?? new Set(noFeedbackSubjects.map((item) => item.subject_code)).size}; ${noFeedbackSubjects.length} class allocations)</h3><p>${noFeedbackMessage}</p><table class="grid-table"><thead><tr><th>Subject</th><th>Code</th><th>Branch</th><th>Year</th><th>Semester</th><th>Section</th><th>Academic Session</th><th>Status</th></tr></thead><tbody>${noFeedbackSubjects.map((item) => `<tr><td>${item.subject_name}</td><td>${item.subject_code}</td><td>${item.branch}</td><td>${item.year}</td><td>${item.semester}</td><td>${item.section}</td><td>${item.academic_session}</td><td>Feedback Pending</td></tr>`).join('')}</tbody></table>` : ''}
+                ${subjectReports.length === 0 && insufficientSubjects.length === 0 && noFeedbackSubjects.length === 0 ? '<p>No subject allocation data is available for this teacher.</p>' : ''}
 
                 <h2>Performance Breakdown (10 Evaluation Parameters)</h2>
+                ${teacherHasFeedback ? `
                 <table class="grid-table">
                     <thead>
                         <tr>
@@ -827,6 +926,7 @@ export default function PerformanceReport() {
                         ${parametersRows}
                     </tbody>
                 </table>
+                ` : `<p>No evaluation parameter chart is available because this report period contains no feedback responses for the teacher.</p>`}
             </body>
             </html>
         `;
@@ -974,7 +1074,7 @@ export default function PerformanceReport() {
             {/* Summary Cards */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-6">
                 {[
-                    { id: 'all', label: 'Total Teachers', value: summary?.total_teachers, icon: Users, color: 'text-indigo-600', bg: 'bg-indigo-50', category: null },
+                    { id: 'all', label: 'Teachers with Feedback', value: summary?.total_teachers, icon: Users, color: 'text-indigo-600', bg: 'bg-indigo-50', category: null },
                     { id: 'Excellent', label: 'Excellent', value: summary?.excellent, icon: Award, color: 'text-emerald-600', bg: 'bg-emerald-50', category: 'Excellent' },
                     { id: 'Good', label: 'Good', value: summary?.good, icon: TrendingUp, color: 'text-blue-600', bg: 'bg-blue-50', category: 'Good' },
                     { id: 'Need Improvement', label: 'Need Improvement', value: summary?.needs_improvement, icon: AlertCircle, color: 'text-rose-600', bg: 'bg-rose-50', category: 'Need Improvement' },
@@ -1015,7 +1115,7 @@ export default function PerformanceReport() {
                         <Award className="text-indigo-600" size={20} />
                         Performance Distribution
                     </h3>
-                    <div className="h-[300px] w-full">
+                    {pieData.length > 0 ? <div className="h-[300px] w-full">
                         <ResponsiveContainer width="100%" height="100%">
                             <PieChart>
                                 <Pie
@@ -1047,7 +1147,10 @@ export default function PerformanceReport() {
                                 />
                             </PieChart>
                         </ResponsiveContainer>
-                    </div>
+                    </div> : <div className="flex h-[220px] flex-col items-center justify-center gap-3 rounded-xl bg-slate-50 px-5 text-center text-slate-500">
+                        <MessageSquare size={28} className="text-slate-400" />
+                        <p className="max-w-sm text-sm">No feedback responses were received during the selected reporting period.</p>
+                    </div>}
                 </div>
 
                 {/* Top Performers Bar Chart */}
@@ -1057,7 +1160,7 @@ export default function PerformanceReport() {
                         <TrendingUp className="text-indigo-600" size={20} />
                         Top Rated Faculty
                     </h3>
-                    <div className="h-[300px] w-full">
+                    {topPerformers.length > 0 ? <div className="h-[300px] w-full">
                         <ResponsiveContainer width="100%" height="100%">
                             <BarChart data={topPerformers} layout="vertical">
                                 <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#f1f5f9" />
@@ -1084,7 +1187,10 @@ export default function PerformanceReport() {
                                 </Bar>
                             </BarChart>
                         </ResponsiveContainer>
-                    </div>
+                    </div> : <div className="flex h-[220px] flex-col items-center justify-center gap-3 rounded-xl bg-slate-50 px-5 text-center text-slate-500">
+                        <TrendingUp size={28} className="text-slate-400" />
+                        <p className="max-w-sm text-sm">No teacher ratings are available for comparison in this period.</p>
+                    </div>}
                 </div>
             </div>
 
@@ -1161,20 +1267,16 @@ export default function PerformanceReport() {
                                                 "text-lg font-black",
                                                 teacher.category === 'Excellent' ? "text-emerald-600" :
                                                     teacher.category === 'Good' ? "text-blue-600" :
-                                                        teacher.category === 'Insufficient Data' ? "text-purple-600" : "text-rose-600"
+                                                        teacher.category === 'Insufficient Data' ? "text-purple-600" : teacher.category === 'No Feedback' ? "text-slate-500" : "text-rose-600"
                                             )}>
-                                                {teacher.average_rating}
+                                                {teacher.average_rating == null ? 'No feedback' : teacher.average_rating.toFixed(2)}
                                             </span>
-                                            <div className="w-16 h-1 bg-slate-100 rounded-full mt-1 overflow-hidden">
-                                                <div
-                                                    className={cn("h-full",
-                                                        teacher.category === 'Excellent' ? "bg-emerald-500" :
-                                                            teacher.category === 'Good' ? "bg-blue-500" :
-                                                                teacher.category === 'Insufficient Data' ? "bg-purple-500" : "bg-rose-500"
-                                                    )}
-                                                    style={{ width: `${(teacher.average_rating / 5) * 100}%` }}
-                                                />
-                                            </div>
+                                            {teacher.average_rating != null && <div className="w-16 h-1 bg-slate-100 rounded-full mt-1 overflow-hidden">
+                                                <div className={cn("h-full",
+                                                    teacher.category === 'Excellent' ? "bg-emerald-500" :
+                                                        teacher.category === 'Good' ? "bg-blue-500" : "bg-purple-500"
+                                                )} style={{ width: `${(teacher.average_rating / 5) * 100}%` }} />
+                                            </div>}
                                         </div>
                                     </td>
                                     <td className="px-6 py-4 text-center">
@@ -1188,12 +1290,12 @@ export default function PerformanceReport() {
                                             teacher.category === 'Excellent' ? "bg-emerald-50 text-emerald-700 border-emerald-200" :
                                                 teacher.category === 'Good' ? "bg-blue-50 text-blue-700 border-blue-200" :
                                                     teacher.category === 'Insufficient Data' ? "bg-purple-50 text-purple-700 border-purple-200" :
-                                                        "bg-rose-50 text-rose-700 border-rose-200"
+                                                        teacher.category === 'No Feedback' ? "bg-slate-100 text-slate-600 border-slate-200" : "bg-rose-50 text-rose-700 border-rose-200"
                                         )}>
                                             <span className={cn("w-1.5 h-1.5 rounded-full",
                                                 teacher.category === 'Excellent' ? "bg-emerald-500" :
                                                     teacher.category === 'Good' ? "bg-blue-500" :
-                                                        teacher.category === 'Insufficient Data' ? "bg-purple-500" : "bg-rose-500"
+                                                        teacher.category === 'Insufficient Data' ? "bg-purple-500" : teacher.category === 'No Feedback' ? "bg-slate-400" : "bg-rose-500"
                                             )} />
                                             {teacher.category}
                                         </span>
@@ -1247,7 +1349,7 @@ export default function PerformanceReport() {
                                         selectedTeacher.category === 'Excellent' ? "bg-emerald-100 text-emerald-600 border-emerald-200" :
                                             selectedTeacher.category === 'Good' ? "bg-blue-100 text-blue-600 border-blue-200" :
                                                 selectedTeacher.category === 'Insufficient Data' ? "bg-purple-100 text-purple-600 border-purple-200" :
-                                                    "bg-rose-100 text-rose-600 border-rose-200"
+                                                    selectedTeacher.category === 'No Feedback' ? "bg-slate-100 text-slate-500 border-slate-200" : "bg-rose-100 text-rose-600 border-rose-200"
                                     )}>
                                         {selectedTeacher.full_name.charAt(0)}
                                     </div>
@@ -1258,10 +1360,10 @@ export default function PerformanceReport() {
                                         <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm">
                                             <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 mb-1">Overall Rating</p>
                                             <div className="flex items-end gap-2">
-                                                <span className="text-4xl font-black text-slate-900">{selectedTeacher.average_rating.toFixed(2)}</span>
-                                                <span className="text-slate-400 font-bold mb-1">/ 5.0</span>
+                                                <span className="text-4xl font-black text-slate-900">{selectedTeacher.average_rating == null ? 'Unavailable' : selectedTeacher.average_rating.toFixed(2)}</span>
+                                                {selectedTeacher.average_rating != null && <span className="text-slate-400 font-bold mb-1">/ 5.0</span>}
                                             </div>
-                                            <details className="group mt-3 border-t border-slate-100 pt-2">
+                                            {selectedTeacher.response_count > 0 ? <details className="group mt-3 border-t border-slate-100 pt-2">
                                                 <summary className="flex cursor-pointer list-none items-center justify-between gap-2 py-1 text-xs font-bold text-indigo-600 hover:text-indigo-800 [&::-webkit-details-marker]:hidden">
                                                     <span>Why this rating?</span>
                                                     <ChevronDown size={15} className="shrink-0 transition-transform group-open:rotate-180" />
@@ -1270,7 +1372,7 @@ export default function PerformanceReport() {
                                                     <div className="divide-y divide-slate-100 rounded-xl border border-slate-100 bg-slate-50/70 px-3">
                                                         <div className="flex items-center justify-between gap-3 py-2">
                                                             <span className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600"><Star size={12} className="text-amber-500" />Average Score</span>
-                                                            <span className="text-xs font-bold tabular-nums text-slate-900">{selectedTeacher.average_rating.toFixed(2)} / 5.0</span>
+                                                            <span className="text-xs font-bold tabular-nums text-slate-900">{selectedTeacher.average_rating?.toFixed(2) ?? 'Unavailable'}{selectedTeacher.average_rating != null ? ' / 5.0' : ''}</span>
                                                         </div>
                                                         <div className="flex items-center justify-between gap-3 py-2">
                                                             <span className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600"><Activity size={12} className="text-slate-400" />Standard Deviation</span>
@@ -1307,7 +1409,7 @@ export default function PerformanceReport() {
                                                         </p>
                                                     </div>
                                                 </div>
-                                            </details>
+                                            </details> : <p className="mt-3 border-t border-slate-100 pt-3 text-left text-sm text-slate-500">No feedback responses were received for this teacher during the selected reporting period.</p>}
                                         </div>
 
                                         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
@@ -1323,7 +1425,7 @@ export default function PerformanceReport() {
                                             selectedTeacher.category === 'Excellent' ? "bg-emerald-50 text-emerald-700 border-emerald-200" :
                                                 selectedTeacher.category === 'Good' ? "bg-blue-50 text-blue-700 border-blue-200" :
                                                     selectedTeacher.category === 'Insufficient Data' ? "bg-purple-50 text-purple-700 border-purple-200" :
-                                                        "bg-rose-50 text-rose-700 border-rose-200"
+                                                        selectedTeacher.category === 'No Feedback' ? "bg-slate-100 text-slate-600 border-slate-200" : "bg-rose-50 text-rose-700 border-rose-200"
                                         )}>
                                             {selectedTeacher.category}
                                         </div>
@@ -1368,6 +1470,7 @@ export default function PerformanceReport() {
                                         <h3 className="text-lg font-black text-slate-900">Overall Performance Breakdown</h3>
                                         <p className="text-sm text-slate-500">Combined scores across all subjects and 10 evaluation parameters</p>
                                     </div>
+                                {selectedTeacher.response_count > 0 ? <>
                                 <div className="h-[400px] w-full mb-8 bg-gradient-to-br from-slate-50/50 to-indigo-50/20 rounded-3xl p-4 border border-slate-100 shadow-inner">
                                     <ResponsiveContainer width="100%" height="100%">
                                         <RadarChart cx="50%" cy="50%" outerRadius="80%" data={getRadarData(selectedTeacher)}>
@@ -1431,6 +1534,10 @@ export default function PerformanceReport() {
                                         </div>
                                     ))}
                                 </div>
+                                </> : <div className="flex min-h-56 flex-col items-center justify-center gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-6 text-center text-slate-500">
+                                    <MessageSquare size={32} className="text-slate-400" />
+                                    <p className="max-w-md text-sm">This report is unavailable because no feedback responses were received for this teacher during the selected period.</p>
+                                </div>}
                                 </section>
 
                                 {/* Subject-wise analysis */}
@@ -1438,6 +1545,11 @@ export default function PerformanceReport() {
                                     <div className="mb-4">
                                         <h3 className="text-xl font-black text-slate-900">Subject-wise Performance</h3>
                                         <p className="mt-1 text-sm text-slate-500">Compare each subject independently to spot areas that need attention.</p>
+                                    </div>
+                                    <div className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                                        <div className="rounded-xl border border-emerald-100 bg-emerald-50/70 p-3"><p className="text-[10px] font-bold uppercase tracking-wide text-emerald-700">Subjects with feedback</p><p className="mt-1 text-xl font-black text-emerald-800">{selectedTeacher.subjects_with_feedback_count ?? 0}</p></div>
+                                        <div className="rounded-xl border border-amber-100 bg-amber-50/70 p-3"><p className="text-[10px] font-bold uppercase tracking-wide text-amber-700">Insufficient responses</p><p className="mt-1 text-xl font-black text-amber-800">{selectedTeacher.subjects_with_insufficient_feedback_count ?? 0}</p></div>
+                                        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3"><p className="text-[10px] font-bold uppercase tracking-wide text-slate-600">Subjects without feedback</p><p className="mt-1 text-xl font-black text-slate-700">{selectedTeacher.subjects_without_feedback_count ?? 0}</p></div>
                                     </div>
 
                                     {(selectedTeacher.subject_performance?.length ?? 0) > 0 ? (
@@ -1532,7 +1644,56 @@ export default function PerformanceReport() {
                                             </div>
                                         </>
                                     ) : (
-                                        <p className="rounded-xl border border-slate-100 bg-slate-50 p-4 text-sm text-slate-500">No subject allocation data is available for this teacher.</p>
+                                        <p className="rounded-xl border border-slate-100 bg-slate-50 p-4 text-sm text-slate-500">No subjects have enough responses for the performance comparison in this reporting period.</p>
+                                    )}
+                                    {(selectedTeacher.subjects_with_insufficient_feedback?.length ?? 0) > 0 && (
+                                        <details className="group mt-4 rounded-2xl border border-amber-200 bg-amber-50/50">
+                                            <summary className="flex cursor-pointer list-none items-center justify-between gap-3 p-4 text-sm font-bold text-amber-900 [&::-webkit-details-marker]:hidden">
+                                                <span>Subjects with insufficient feedback ({selectedTeacher.subjects_with_insufficient_feedback_count})</span>
+                                                <ChevronDown size={16} className="transition-transform group-open:rotate-180" />
+                                            </summary>
+                                            <div className="space-y-2 border-t border-amber-100 p-4">
+                                                {(selectedTeacher.subjects_with_insufficient_feedback ?? []).map((subject) => (
+                                                    <div key={subject.subject_code} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white p-3 text-sm">
+                                                        <span className="font-semibold text-slate-800">{subject.subject_name} <span className="font-mono text-xs text-slate-500">({subject.subject_code})</span></span>
+                                                        <span className="text-xs text-amber-800">{subject.response_count} of {subject.minimum_responses} required responses · no rating shown</span>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </details>
+                                    )}
+                                    {(selectedTeacher.subjects_without_feedback?.length ?? 0) > 0 && (
+                                        <details className="group mt-3 rounded-2xl border border-slate-200 bg-slate-50">
+                                            <summary className="flex cursor-pointer list-none items-center justify-between gap-3 p-4 text-sm font-bold text-slate-800 [&::-webkit-details-marker]:hidden">
+                                                <span>Subjects Without Feedback ({selectedTeacher.subjects_without_feedback_count})</span>
+                                                <ChevronDown size={16} className="transition-transform group-open:rotate-180" />
+                                            </summary>
+                                            <div className="border-t border-slate-200 p-4">
+                                                <p className="mb-3 text-sm text-slate-600">{noFeedbackMessage}</p>
+                                                <p className="mb-3 text-xs text-slate-500">{selectedTeacher.pending_allocations_count ?? selectedTeacher.subjects_without_feedback?.length ?? 0} pending class allocations. These subjects are excluded from the performance comparison.</p>
+                                                <div className="space-y-4">
+                                                    {pendingAllocationGroups.map((group) => (
+                                                        <div key={group.subject_code}>
+                                                            <h4 className="mb-2 text-sm font-bold text-slate-800">{group.subject_name} <span className="font-mono text-xs text-slate-500">({group.subject_code})</span></h4>
+                                                            <div className="space-y-2">
+                                                                {group.allocations.map((allocation) => (
+                                                                    <div key={allocation.allocation_id} className="flex flex-col gap-3 rounded-xl border border-slate-100 bg-white p-3 sm:flex-row sm:items-center sm:justify-between">
+                                                                        <div className="text-sm text-slate-700">
+                                                                            <p>{allocation.branch} · Year {allocation.year} · Semester {allocation.semester} · Section {allocation.section}</p>
+                                                                            <p className="mt-1 text-xs text-slate-500">Academic Session: {allocation.academic_session} · {allocation.teacher_name} ({allocation.teacher_id})</p>
+                                                                            <span className="mt-2 inline-block rounded-full bg-amber-50 px-2 py-1 text-xs font-bold text-amber-800">Feedback Pending</span>
+                                                                        </div>
+                                                                        <button type="button" onClick={() => goToAccessControl(allocation)} className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-700">
+                                                                            <ExternalLink size={14} /> Create Feedback Link
+                                                                        </button>
+                                                                    </div>
+                                                                ))}
+                                                            </div>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        </details>
                                     )}
                                 </section>
                             </div>
