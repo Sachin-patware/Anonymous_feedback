@@ -71,3 +71,15 @@ export async function apiFetch(endpoint: string, options: RequestInit = {}) {
 
     return response;
 }
+
+/** PATCH a row by its immutable, originally loaded database key. */
+export async function patchRecord(tableName: string, recordId: string | number | null | undefined, changes: Record<string, unknown>) {
+    if (recordId === undefined || recordId === null || String(recordId).trim() === '') {
+        throw new Error('Cannot update a record without its original primary key.');
+    }
+    const query = new URLSearchParams({ record_id: String(recordId) });
+    return apiFetch(`/dashboard-admin/table/${encodeURIComponent(tableName)}/update/?${query.toString()}`, {
+        method: 'PATCH',
+        body: JSON.stringify(changes),
+    });
+}

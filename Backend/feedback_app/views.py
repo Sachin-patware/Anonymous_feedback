@@ -1,7 +1,7 @@
 from django.http import JsonResponse
 from django.db import connections
 from django.db.utils import DatabaseError
-from django.views.decorators.http import require_POST, require_GET
+from django.views.decorators.http import require_POST, require_GET, require_http_methods
 from django.views.decorators.csrf import csrf_exempt
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -235,7 +235,7 @@ def logout(request):
     return response
 
 @csrf_exempt
-@require_POST
+@require_http_methods(["PATCH"])
 @jwt_hod_or_admin_required
 def admin_change_password(request):
     """API for changing password, requiring old password confirmation"""
@@ -1154,158 +1154,144 @@ def admin_add_row(request, table_name):
 
 
 @csrf_exempt
-@require_POST
+@require_http_methods(["PATCH"])
 @jwt_hod_or_admin_required
-def admin_update_row(request, table_name, row_id):
-    """Update a row in a table"""
-    # Restricted Tables
+def admin_update_row(request, table_name, row_id=None):
+    """Partially update an existing row identified by its original primary key."""
+    from django.db import IntegrityError
+
     if table_name.lower() in ['feedback_response', 'feedback_submissionlog']:
         return JsonResponse({"status": "error", "error": "This table is read-only"}, status=403)
-        
+
     try:
-        # Find the model
-        model = None
-        for m in apps.get_app_config('feedback_app').get_models():
-            if m._meta.db_table == table_name or m.__name__ == table_name:
-                model = m
-                break
-        
+        model = next((m for m in apps.get_app_config('feedback_app').get_models()
+                      if m._meta.db_table == table_name or m.__name__ == table_name), None)
         if not model:
-            return JsonResponse({
-                "status": "error",
-                "error": f"table '{table_name}' not found"
-            }, status=404)
-        
-        # Parse request body
+            return JsonResponse({"status": "error", "error": f"table '{table_name}' not found"}, status=404)
+        if request.user.role == 'hod' and model.__name__ == 'StaffUser':
+            return JsonResponse({"status": "error", "error": "HOD cannot modify users"}, status=403)
+
+        original_id = request.GET.get('record_id', row_id)
+        if original_id is None:
+            return JsonResponse({"status": "error", "error": "record_id is required"}, status=400)
         try:
             payload = json.loads(request.body)
-        except:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             return JsonResponse({"status": "error", "error": "invalid JSON"}, status=400)
-        
-        # RBAC: Check visibility and branch ownership
-        if request.user.role == 'hod':
-            if model.__name__ == 'StaffUser':
-                return JsonResponse({"status": "error", "error": "HOD cannot modify users"}, status=403)
-            
-            # Branch validation for update payload
-            branch_key = None
-            if model.__name__ == 'Academic_Allocation': branch_key = 'TargetBranch'
-            
-            if branch_key:
-                branch_val = payload.get(branch_key)
-                if branch_val and branch_val not in request.user.branches:
-                    return JsonResponse({"status": "error", "error": f"You do not have permission to move data to branch {branch_val}"}, status=403)
+        if not isinstance(payload, dict) or not payload:
+            return JsonResponse({"status": "error", "error": "A non-empty JSON object is required"}, status=400)
 
-        # Security: Prevent logged-in user from deactivating their own account
-        if model.__name__ == 'StaffUser':
-            user_pk = getattr(request.user, 'pk', None)
-            user_id = getattr(request.user, 'id', None)
-            user_username = getattr(request.user, 'username', '')
-            if str(row_id) in [str(user_pk), str(user_id), str(user_username)]:
-                if 'is_active' in payload:
-                    is_active_val = payload.get('is_active')
-                    if is_active_val is False or str(is_active_val).lower() in ['false', '0']:
-                        return JsonResponse({"status": "error", "error": "You cannot deactivate your own account."}, status=400)
-
-        # Get the object (applying role filters to ensure they can't see it)
+        visible_qs = apply_role_filters(request.user, model.objects.all(), model)
         try:
-            # Re-apply role filters to ensure they can't update what they can't see
-            visible_qs = apply_role_filters(request.user, model.objects.all(), model)
-            obj = visible_qs.get(pk=row_id)
-        except model.DoesNotExist:
-            return JsonResponse({
-                "status": "error",
-                "error": f"row with id {row_id} not found or access denied"
-            }, status=404)
+            obj = visible_qs.get(pk=original_id)
+        except (model.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({"status": "error", "error": "record not found or access denied"}, status=404)
 
+        if request.user.role == 'hod' and model.__name__ == 'Academic_Allocation':
+            target_branch = payload.get('TargetBranch', obj.TargetBranch)
+            if target_branch not in request.user.branches:
+                return JsonResponse({"status": "error", "error": f"You do not have permission for branch {target_branch}"}, status=403)
         if request.user.role == 'hod' and model.__name__ == 'Academic_Subject' and 'branches' in payload:
-            new_branches = payload.get('branches', [])
+            new_branches = payload['branches']
             if isinstance(new_branches, str):
                 try:
                     new_branches = json.loads(new_branches)
-                except:
-                    new_branches = []
-            
-            old_branches = obj.branches if isinstance(obj.branches, list) else []
-            old_set = set(old_branches)
-            new_set = set(new_branches)
-            
-            added = new_set - old_set
-            removed = old_set - new_set
-            
-            for b in added:
-                if b not in request.user.branches:
-                    return JsonResponse({"status": "error", "error": f"You do not have permission to add branch {b}"}, status=403)
-                    
-            for b in removed:
-                if b not in request.user.branches:
-                    return JsonResponse({"status": "error", "error": f"You do not have permission to remove branch {b}"}, status=403)
+                except json.JSONDecodeError:
+                    return JsonResponse({"status": "error", "error": "branches must be a JSON list"}, status=400)
+            old_branches = set(obj.branches if isinstance(obj.branches, list) else [])
+            new_branches = set(new_branches if isinstance(new_branches, list) else [])
+            if not (old_branches ^ new_branches).issubset(set(request.user.branches)):
+                return JsonResponse({"status": "error", "error": "You do not have permission to change one or more subject branches"}, status=403)
 
-        if model.__name__ == 'StaffUser' and obj.pk == request.user.pk:
-            if 'is_active' in payload:
-                is_active_val = payload.get('is_active')
-                if is_active_val is False or str(is_active_val).lower() in ['false', '0']:
-                    return JsonResponse({"status": "error", "error": "You cannot deactivate your own account."}, status=400)
-        
-        # Map models to serializers for better validation
+        if model.__name__ == 'StaffUser' and obj.pk == request.user.pk and 'is_active' in payload:
+            if payload['is_active'] is False or str(payload['is_active']).lower() in ['false', '0']:
+                return JsonResponse({"status": "error", "error": "You cannot deactivate your own account."}, status=400)
+
         serializer_map = {
             'Academic_Subject': AcademicSubjectSerializer,
             'Faculty_Teacher': FacultyTeacherSerializer,
             'Academic_Allocation': AcademicAllocationSerializer,
-            'StaffUser': StaffUserSerializer
+            'StaffUser': StaffUserSerializer,
         }
-        
         serializer_class = serializer_map.get(model.__name__)
-        
+        changes = {}
         if serializer_class:
-            serializer = serializer_class(obj, data=payload, partial=True)
+            serializer = serializer_class(obj, data=payload, partial=True, context={'request': request})
             if not serializer.is_valid():
-                error_msgs = []
-                for field, errors in serializer.errors.items():
-                    error_msgs.append(f"{field}: {', '.join(errors)}")
-                return JsonResponse({"status": "error", "error": "; ".join(error_msgs)}, status=400)
-            
-            serializer.save()
-            return JsonResponse({
-                "status": "ok",
-                "message": "row updated successfully"
-            })
+                errors = '; '.join(f"{field}: {', '.join(map(str, errors))}" for field, errors in serializer.errors.items())
+                return JsonResponse({"status": "error", "error": errors, "errors": serializer.errors}, status=400)
+            changes = dict(serializer.validated_data)
+        else:
+            for name, value in payload.items():
+                try:
+                    field = model._meta.get_field(name)
+                except Exception:
+                    return JsonResponse({"status": "error", "error": f"Unknown field: {name}"}, status=400)
+                if field.primary_key or getattr(field, 'auto_created', False):
+                    return JsonResponse({"status": "error", "error": f"Field {name} cannot be changed"}, status=400)
+                try:
+                    if field.is_relation and field.many_to_one:
+                        related = field.related_model.objects.get(pk=value)
+                        changes[name] = related
+                    else:
+                        changes[name] = field.to_python(value)
+                except (ValueError, TypeError, ValidationError, field.related_model.DoesNotExist if field.is_relation else ValueError) as exc:
+                    return JsonResponse({"status": "error", "error": f"Invalid value for {name}: {exc}"}, status=400)
 
-        # Fallback for models without dedicated serializers
-        # Update fields
-        for field, value in payload.items():
-            if hasattr(obj, field):
-                # Handle foreign keys
-                field_obj = model._meta.get_field(field)
-                if field_obj.is_relation:
-                    # Get related model
-                    related_model = field_obj.related_model
-                    if value:
-                        try:
-                            related_obj = related_model.objects.get(pk=value)
-                            setattr(obj, field, related_obj)
-                        except:
-                            pass
+        pk_field = model._meta.pk.name
+        requested_pk = changes.pop(pk_field, None)
+        new_pk = str(requested_pk) if requested_pk is not None else str(obj.pk)
+        old_pk = str(obj.pk)
+        if new_pk != old_pk and model.__name__ not in ('Faculty_Teacher', 'Academic_Subject'):
+            return JsonResponse({"status": "error", "error": f"Primary key {pk_field} is immutable"}, status=400)
+
+        with transaction.atomic():
+            # Serialize concurrent edits/deletes of the same row. The original PK
+            # remains the lookup key even when the submitted payload changes it.
+            locked_obj = model.objects.select_for_update().filter(pk=old_pk).first()
+            if locked_obj is None:
+                return JsonResponse({"status": "error", "error": "record not found"}, status=404)
+            obj = locked_obj
+            if serializer_class:
+                serializer.instance = obj
+            if new_pk != old_pk:
+                if model.objects.filter(pk=new_pk).exists():
+                    return JsonResponse({"status": "error", "error": f"{pk_field} already exists", "field": pk_field}, status=409)
+                # These legacy unmanaged tables use business keys as PKs. Their only
+                # dependent FK is Academic_Allocation; defer constraints so both sides
+                # of the relationship move atomically without deleting/recreating rows.
+                with connections['default'].cursor() as cursor:
+                    cursor.execute('SET CONSTRAINTS ALL DEFERRED')
+                if model.__name__ == 'Faculty_Teacher':
+                    Academic_Allocation.objects.filter(TeacherID_id=old_pk).update(TeacherID_id=new_pk)
                 else:
-                    setattr(obj, field, value)
-        
-        obj.save()
-        
-        return JsonResponse({
-            "status": "ok",
-            "message": "row updated successfully"
-        })
-    except Exception as e:
-        return JsonResponse({
-            "status": "error",
-            "error": str(e)
-        }, status=500)
+                    Academic_Allocation.objects.filter(SubjectCode_id=old_pk).update(SubjectCode_id=new_pk)
+            if new_pk != old_pk:
+                changes[pk_field] = new_pk
+                updated = model.objects.filter(pk=old_pk).update(**changes)
+                if not updated:
+                    return JsonResponse({"status": "error", "error": "record not found"}, status=404)
+                obj.pk = new_pk
+            elif serializer_class:
+                serializer.save()
+            else:
+                for name, value in changes.items():
+                    setattr(obj, name, value)
+                obj.save()
+
+        return JsonResponse({"status": "ok", "message": "row updated successfully", "pk": obj.pk})
+    except IntegrityError as exc:
+        return JsonResponse({"status": "error", "error": "The update conflicts with an existing value or relationship."}, status=409)
+    except ValidationError as exc:
+        return JsonResponse({"status": "error", "error": getattr(exc, 'message_dict', exc.messages)}, status=400)
+    except Exception as exc:
+        return JsonResponse({"status": "error", "error": str(exc)}, status=500)
 
 
 @csrf_exempt
-@require_POST
+@require_http_methods(["DELETE"])
 @jwt_hod_or_admin_required
-def admin_delete_row(request, table_name, row_id):
+def admin_delete_row(request, table_name, row_id=None):
     """Delete a row from a table"""
     # Restricted Tables: only admin may delete feedback records (HOD cannot)
     if table_name.lower() in ['feedback_response', 'feedback_submissionlog'] and getattr(request.user, 'role', None) != 'admin':
@@ -1324,6 +1310,10 @@ def admin_delete_row(request, table_name, row_id):
                 "status": "error",
                 "error": f"table '{table_name}' not found"
             }, status=404)
+
+        row_id = request.GET.get('record_id', row_id)
+        if row_id is None:
+            return JsonResponse({"status": "error", "error": "record_id is required"}, status=400)
 
         # Security: Prevent logged-in user from deleting their own account
         if model.__name__ == 'StaffUser':
@@ -1374,7 +1364,7 @@ def admin_get_token(request):
     })
 
 @csrf_exempt
-@require_POST
+@require_http_methods(["PATCH"])
 @jwt_hod_or_admin_required
 def admin_update_token(request):
     """Update the global student access token"""
@@ -2017,7 +2007,7 @@ def admin_list_access_grants(request):
 
 
 @csrf_exempt
-@require_POST
+@require_http_methods(["PATCH"])
 @jwt_hod_or_admin_required
 def admin_toggle_access_grant(request, grant_id):
     """Toggle active status of an Access Grant"""
@@ -2058,7 +2048,7 @@ def admin_toggle_access_grant(request, grant_id):
 
 
 @csrf_exempt
-@require_POST
+@require_http_methods(["DELETE"])
 @jwt_hod_or_admin_required
 def admin_delete_access_grant(request, grant_id):
     """Delete an Access Grant record"""
@@ -2089,7 +2079,7 @@ def admin_generate_signature(request):
     return admin_generate_access_grant(request)
 
 
-@require_POST
+@require_http_methods(["PATCH"])
 def admin_first_login_change_password(request):
     """Allows Admin/HOD to change their password on first login."""
     auth_header = request.headers.get('Authorization')

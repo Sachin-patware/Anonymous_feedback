@@ -100,7 +100,7 @@ export default function AdminLayout({
         setIsChangingPassword(true);
         try {
             const res = await apiFetch('/dashboard-admin/change-password/', {
-                method: 'POST',
+                method: 'PATCH',
                 body: JSON.stringify({
                     old_password: passwordData.old,
                     password: passwordData.new

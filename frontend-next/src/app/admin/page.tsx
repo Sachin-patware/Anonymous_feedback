@@ -4,7 +4,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { Database, Loader2, AlertCircle, Edit, Trash2, ChevronLeft, ChevronRight, Search, X, Save, ArrowUpDown, ArrowUp, ArrowDown, Copy, RefreshCw, Key, Link, BarChart3, TableProperties, Plus, Minus, Shield, User, BookText, Briefcase, Calendar, School, Hash, GraduationCap, ClipboardEdit, Eye, EyeOff, Lock, ShieldCheck, Download, CheckCircle2, Clock, Users, Ban, Power, ExternalLink, QrCode, Sparkles } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import API_BASE_URL from '@/config';
-import { apiFetch } from '@/lib/api';
+import { apiFetch, patchRecord } from '@/lib/api';
 import { Toast, ToastType } from '@/components/ui/Toast';
 import { cn } from '@/lib/utils';
 import {
@@ -766,6 +766,7 @@ export default function AdminDashboard() {
     const READ_ONLY_TABLES = ['feedback_response', 'feedback_submissionlog'];
 
     const [editingRow, setEditingRow] = useState<any | null>(null);
+    const [isSavingEdit, setIsSavingEdit] = useState(false);
     const [deleteConfirm, setDeleteConfirm] = useState<any | null>(null);
     // Second confirmation step for sensitive (feedback) tables
     const [deleteFinalConfirm, setDeleteFinalConfirm] = useState(false);
@@ -964,7 +965,7 @@ export default function AdminDashboard() {
         setFirstLoginSubmitting(true);
         try {
             const res = await apiFetch('/dashboard-admin/change-first-password/', {
-                method: 'POST',
+                method: 'PATCH',
                 body: JSON.stringify({
                     new_password: firstLoginPassword,
                     confirm_password: firstLoginConfirmPassword
@@ -992,7 +993,7 @@ export default function AdminDashboard() {
     const toggleGrantActive = async (grantId: number) => {
         try {
             const res = await apiFetch(`/dashboard-admin/access-grants/${grantId}/toggle/`, {
-                method: 'POST'
+                method: 'PATCH'
             });
             const data = await res.json();
             if (data.status === 'ok') {
@@ -1010,7 +1011,7 @@ export default function AdminDashboard() {
         if (!confirm("Are you sure you want to delete this access grant record?")) return;
         try {
             const res = await apiFetch(`/dashboard-admin/access-grants/${grantId}/delete/`, {
-                method: 'POST'
+                method: 'DELETE'
             });
             const data = await res.json();
             if (data.status === 'ok') {
@@ -1189,7 +1190,20 @@ export default function AdminDashboard() {
     };
 
     const handleEdit = (row: any) => {
-        setEditingRow({ ...row });
+        if (!tableData?.pk_field) {
+            showToast('Unable to identify this record. Refresh the table and try again.', 'error');
+            return;
+        }
+        const originalRecordId = row?.[tableData.pk_field];
+        if (originalRecordId === undefined || originalRecordId === null || originalRecordId === '') {
+            showToast(`This row is missing its ${tableData.pk_field} value. Refresh the table and try again.`, 'error');
+            return;
+        }
+        setEditingRow({
+            ...row,
+            __originalRecordId: originalRecordId,
+            __originalValues: { ...row },
+        });
     };
 
     const handleAddRow = async () => {
@@ -1230,12 +1244,9 @@ export default function AdminDashboard() {
             return;
         }
         const pkValue = row[tableData.pk_field];
-        const payload = { ...row, is_active: !row.is_active };
+        const payload = { is_active: !row.is_active };
         try {
-            const res = await apiFetch(`/dashboard-admin/table/${selectedTable}/${pkValue}/update/`, {
-                method: 'POST',
-                body: JSON.stringify(payload),
-            });
+            const res = await patchRecord(selectedTable, pkValue, payload);
             const data = await res.json();
             if (data.status === 'ok') {
                 showToast(`Status updated successfully`, 'success');
@@ -1256,16 +1267,27 @@ export default function AdminDashboard() {
             return;
         }
 
+        setIsSavingEdit(true);
         try {
-            const pkValue = editingRow[tableData.pk_field];
-            const payload = { ...editingRow };
+            const pkValue = editingRow.__originalRecordId;
+            if (pkValue === undefined || pkValue === null || pkValue === '') {
+                showToast('Unable to identify this record. Close the editor, refresh the table, and try again.', 'error');
+                return;
+            }
+            const originalValues = editingRow.__originalValues || {};
+            const payload = Object.fromEntries(
+                Object.entries(editingRow).filter(([field, value]) =>
+                    !field.startsWith('__') && JSON.stringify(value) !== JSON.stringify(originalValues[field])
+                )
+            );
+            if (!Object.keys(payload).length) {
+                setEditingRow(null);
+                return;
+            }
             if (typeof payload.password === 'string' && (payload.password === MASKED_PASSWORD_VALUE || payload.password.trim() === '')) {
                 delete payload.password;
             }
-            const res = await apiFetch(`/dashboard-admin/table/${selectedTable}/${pkValue}/update/`, {
-                method: 'POST',
-                body: JSON.stringify(payload),
-            });
+            const res = await patchRecord(selectedTable, pkValue, payload);
             const data = await res.json();
             if (data.status === 'ok') {
                 showToast('Row updated successfully', 'success');
@@ -1276,6 +1298,8 @@ export default function AdminDashboard() {
             }
         } catch (error) {
             showToast('Error updating row', 'error');
+        } finally {
+            setIsSavingEdit(false);
         }
     };
 
@@ -1289,8 +1313,9 @@ export default function AdminDashboard() {
 
         try {
             const pkValue = row[tableData.pk_field];
-            const res = await apiFetch(`/dashboard-admin/table/${selectedTable}/${pkValue}/delete/`, {
-                method: 'POST',
+            const query = new URLSearchParams({ record_id: String(pkValue) });
+            const res = await apiFetch(`/dashboard-admin/table/${selectedTable}/delete/?${query.toString()}`, {
+                method: 'DELETE',
             });
             const data = await res.json();
             if (data.status === 'ok') {
@@ -2333,17 +2358,20 @@ export default function AdminDashboard() {
                                                 />
                                             </div>
                                         )}
-                                        {(selectedTable.toLowerCase() === 'feedback_response' || selectedTable.toLowerCase() === 'feedback_submissionlog') && (
+                                        {(selectedTable.toLowerCase() === 'feedback_response' || selectedTable.toLowerCase() === 'feedback_submissionlog'
+                                        || selectedTable.toLowerCase() === 'academic_allocation') && (
                                             <button
                                                 type="button"
                                                 onClick={() => {
                                                     setSearchQuery('');
                                                     setSearchColumn('all');
                                                     setTableFilters({});
-                                                    if (selectedTable.toLowerCase() === 'feedback_response') {
+                                                    if (selectedTable.toLowerCase() === 'feedback_response'
+                                                    || selectedTable.toLowerCase() === 'academic_allocation' 
+                                                  ){
                                                         setTableAcademicSession('');
                                                     }
-                                                    setTableDateRange('');
+                                                    setTableDateRange('all_time');
                                                     setTableCustomStart('');
                                                     setTableCustomEnd('');
                                                     setCurrentPage(1);
@@ -2550,10 +2578,7 @@ export default function AdminDashboard() {
                                                                 {!READ_ONLY_TABLES.some(t => t.toLowerCase() === selectedTable.toLowerCase()) && (
                                                                     <div className="flex items-center justify-end gap-1.5 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
                                                                         <button
-                                                                            onClick={() => {
-                                                                                setEditingRow(row);
-                                                                                setNewRowData({ ...row });
-                                                                            }}
+                                                                            onClick={() => handleEdit(row)}
                                                                             className="p-1.5 sm:p-2 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 bg-slate-100 md:bg-transparent transition-all"
                                                                             title="Edit"
                                                                         >
@@ -2756,10 +2781,11 @@ export default function AdminDashboard() {
                             </button>
                             <button
                                 onClick={handleSaveEdit}
+                                disabled={isSavingEdit}
                                 className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-indigo-700 text-white font-bold hover:from-indigo-700 hover:to-indigo-800 shadow-lg shadow-indigo-200/50 transition-all flex items-center gap-2 active:scale-[0.98]"
                             >
                                 <Save size={18} />
-                                Save Changes
+                                {isSavingEdit ? 'Saving…' : 'Save Changes'}
                             </button>
                         </div>
                     </motion.div>

@@ -1,9 +1,26 @@
 from rest_framework import serializers
+import re
 from django.utils import timezone
 from django import forms
 from datetime import date
 from feedback_app.models import Academic_Subject, Faculty_Teacher, Academic_Allocation, StaffUser
 from feedback_app.academic_sessions import normalize_academic_session
+
+
+def validate_identifier(value, field_name="ID", max_length=50):
+    value = str(value).strip()
+    if not value:
+        raise serializers.ValidationError(f"{field_name} cannot be empty.")
+    if len(value) > max_length:
+        raise serializers.ValidationError(
+            f"{field_name} must be at most {max_length} characters."
+        )
+    if not re.search(r"[a-zA-Z0-9]", value):
+        raise serializers.ValidationError(
+            f"{field_name} must contain at least one letter or number. "
+            "An ID cannot contain only special characters."
+        )
+    return value
 
 
 class LoginSerializer(forms.Form):
@@ -91,9 +108,7 @@ class AcademicSubjectSerializer(serializers.ModelSerializer):
         fields = '__all__'
 
     def validate_SubjectCode(self, value):
-        if not value.isalnum():
-            raise serializers.ValidationError("Subject code must be alphanumeric.")
-        return value.upper()
+        return validate_identifier(value, "Subject Code", 50)
 
     def validate_Semester(self, value):
         if not (1 <= value <= 8):
@@ -116,9 +131,7 @@ class FacultyTeacherSerializer(serializers.ModelSerializer):
         fields = '__all__'
 
     def validate_TeacherID(self, value):
-        if len(value) > 10:
-            raise serializers.ValidationError("Teacher ID must be at most 10 characters.")
-        return value.upper()
+        return validate_identifier(value, "Teacher ID", 50)
 
 
 class AcademicAllocationSerializer(serializers.ModelSerializer):
@@ -156,15 +169,33 @@ class StaffUserSerializer(serializers.ModelSerializer):
             'password': {'write_only': True, 'required': False}
         }
 
+    def validate_username(self, value):
+        return validate_identifier(value, "Username", 150)
+
+    def validate_password(self, value):
+        if not value or not value.strip():
+            raise serializers.ValidationError(
+                "Password is required when creating a staff account."
+            )
+        if value == "********":
+            raise serializers.ValidationError("Please enter a valid password.")
+        if len(value) < 8:
+            raise serializers.ValidationError(
+                "Password must be at least 8 characters long."
+            )
+        return value
+
+    def validate(self, attrs):
+        if self.instance is None and not attrs.get('password'):
+            raise serializers.ValidationError({
+                'password': 'Password is required when creating staff.'
+            })
+        return attrs
+
     def create(self, validated_data):
-        # Hash the password on create (default ModelSerializer.create stores it as plain text,
-        # so login fails until the password is set again via edit).
-        password = validated_data.pop('password', None)
+        password = validated_data.pop('password')
         instance = StaffUser(**validated_data)
-        if password and password != "********":
-            instance.set_password(password)
-        else:
-            instance.set_unusable_password()
+        instance.set_password(password)
         instance.save()
         return instance
 
